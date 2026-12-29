@@ -1,6 +1,370 @@
-//! All DeepSeek traffic goes through this module.
-// ponytail: dead_code allowed until `Client` exists and uses these (Stage 2).
-#![allow(dead_code)]
+//! All DeepSeek traffic goes through this module; `Client` is the way in.
 
 mod endpoints;
+mod pow;
+mod stream;
 mod types;
+
+use std::fmt;
+use std::io::{BufReader, Read, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use ureq::{Body, http::Response};
+
+pub use types::Session;
+
+const USER_AGENT: &str = concat!("ds/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    Login {
+        endpoint: &'static str,
+    },
+    HumanCheck {
+        endpoint: &'static str,
+    },
+    Refused {
+        endpoint: &'static str,
+    },
+    SlowDown {
+        endpoint: &'static str,
+        wait: Option<u64>,
+    },
+    ApiChanged {
+        endpoint: &'static str,
+        field: String,
+    },
+    Api {
+        endpoint: &'static str,
+        code: i64,
+        message: String,
+    },
+    Network {
+        endpoint: &'static str,
+        message: String,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Login { endpoint } => {
+                write!(f, "{endpoint}: not logged in, run `ds login --token`")
+            }
+            Error::HumanCheck { endpoint } => {
+                write!(
+                    f,
+                    "{endpoint}: DeepSeek asks for a human check (browser mode is not built yet)"
+                )
+            }
+            Error::Refused { endpoint } => {
+                write!(
+                    f,
+                    "{endpoint}: DeepSeek refused the direct request (browser mode is not built yet)"
+                )
+            }
+            Error::SlowDown {
+                endpoint,
+                wait: Some(s),
+            } => write!(f, "{endpoint}: slow down, wait {s}s"),
+            Error::SlowDown {
+                endpoint,
+                wait: None,
+            } => write!(f, "{endpoint}: slow down and try later"),
+            Error::ApiChanged { endpoint, field } => {
+                write!(f, "{endpoint}: the API changed, bad field {field}")
+            }
+            Error::Api {
+                endpoint,
+                code,
+                message,
+            } => {
+                // server text: keep control sequences off the terminal
+                let message: String = message.chars().filter(|c| !c.is_control()).collect();
+                write!(f, "{endpoint}: error {code} {message}")
+            }
+            Error::Network { endpoint, message } => write!(f, "{endpoint}: network: {message}"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Ready { message_id: i64 },
+    Think(String),
+    Text(String),
+    Title(String),
+}
+
+pub struct Message<'a> {
+    pub chat: &'a str,
+    /// The reply this message follows; `None` starts the chat.
+    pub parent: Option<i64>,
+    pub prompt: &'a str,
+    pub think: bool,
+    pub search: bool,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    base: String,
+    token: String,
+    /// `--debug`: where the log goes.
+    log: Option<PathBuf>,
+}
+
+impl Client {
+    pub fn new(token: String, log: Option<PathBuf>) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0) // never carry the token somewhere else
+            .user_agent(USER_AGENT)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            // ponytail: no limit on the body, a stalled reply needs Ctrl+C
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .build()
+            .new_agent();
+        Client {
+            agent,
+            base: endpoints::BASE.into(),
+            token,
+            log,
+        }
+    }
+
+    /// The first page only: how to ask for the next is not recorded yet.
+    pub fn list_sessions(&self) -> Result<Vec<Session>, Error> {
+        let ep = endpoints::LIST_SESSIONS;
+        let page: types::SessionPage = self.request(ep, None, None, |r| unwrap(ep, r))?;
+        Ok(page.chat_sessions)
+    }
+
+    pub fn create_session(&self) -> Result<String, Error> {
+        let ep = endpoints::CREATE_SESSION;
+        let made: types::Created = self.request(ep, Some(&json!({})), None, |r| unwrap(ep, r))?;
+        Ok(made.chat_session.id)
+    }
+
+    /// Fetches and solves a challenge: the value of the proof-of-work header.
+    pub fn check_pow(&self) -> Result<String, Error> {
+        let ep = endpoints::POW_CHALLENGE;
+        let body = json!({ "target_path": endpoints::POW_TARGET });
+        let data: types::PowData = self.request(ep, Some(&body), None, |r| unwrap(ep, r))?;
+        let c = data.challenge;
+        let changed = |field: &str| Error::ApiChanged {
+            endpoint: ep,
+            field: field.into(),
+        };
+        if c.algorithm != endpoints::POW_ALGORITHM {
+            return Err(changed("algorithm"));
+        }
+        let answer = pow::solve(&c.challenge, &c.salt, c.expire_at, c.difficulty)
+            .ok_or_else(|| changed("challenge (no answer found)"))?;
+        let header = types::PowAnswer {
+            algorithm: &c.algorithm,
+            challenge: &c.challenge,
+            salt: &c.salt,
+            answer,
+            signature: &c.signature,
+            target_path: &c.target_path,
+        };
+        Ok(base64(&serde_json::to_vec(&header).expect("plain strings")))
+    }
+
+    /// Sends once. Never retries: that is the user's call.
+    pub fn send_message(&self, m: Message, on: &mut dyn FnMut(Event)) -> Result<(), Error> {
+        let ep = endpoints::COMPLETION;
+        let pow = self.check_pow()?;
+        let body = serde_json::to_value(types::Completion {
+            chat_session_id: m.chat,
+            parent_message_id: m.parent,
+            prompt: m.prompt,
+            ref_file_ids: [],
+            thinking_enabled: m.think,
+            search_enabled: m.search,
+        })
+        .expect("plain values");
+        self.request(ep, Some(&body), Some(&pow), |r| {
+            if r.body().mime_type() == Some("text/event-stream") {
+                return stream::read(BufReader::new(r.into_body().into_reader()), on);
+            }
+            // errors come back as the usual envelope instead of a stream
+            unwrap::<Value>(ep, r)?;
+            Err(Error::ApiChanged {
+                endpoint: ep,
+                field: "content-type".into(),
+            })
+        })
+    }
+
+    /// The only place a request is built, sent and logged.
+    fn request<T>(
+        &self,
+        ep: &'static str,
+        body: Option<&Value>,
+        pow: Option<&str>,
+        read: impl FnOnce(Response<Body>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let start = Instant::now();
+        let url = format!("{}{ep}", self.base);
+        let auth = format!("Bearer {}", self.token);
+        let mut headers = vec![
+            ("authorization", auth.as_str()),
+            endpoints::CLIENT_PLATFORM,
+            endpoints::CLIENT_VERSION,
+        ];
+        if let Some(pow) = pow {
+            headers.push((endpoints::POW_HEADER, pow));
+        }
+        if self.log.is_some() {
+            eprintln!("{ep}: user-agent: {USER_AGENT}");
+            for (name, value) in &headers {
+                let secret = *name == "authorization" || *name == endpoints::POW_HEADER;
+                eprintln!("{ep}: {name}: {}", if secret { "(hidden)" } else { value });
+            }
+        }
+        let sent = match body {
+            None => {
+                let (key, value) = endpoints::LIST_SESSIONS_QUERY;
+                let mut r = self.agent.get(&url).query(key, value);
+                for (name, value) in &headers {
+                    r = r.header(*name, *value);
+                }
+                r.call()
+            }
+            Some(body) => {
+                let mut r = self
+                    .agent
+                    .post(&url)
+                    .header("content-type", "application/json");
+                for (name, value) in &headers {
+                    r = r.header(*name, *value);
+                }
+                r.send(body.to_string())
+            }
+        };
+        let mut status = 0;
+        let result = sent
+            .map_err(|e| Error::Network {
+                endpoint: ep,
+                message: e.to_string(),
+            })
+            .and_then(|response| {
+                status = response.status().as_u16();
+                check_status(ep, &response)?;
+                read(response)
+            });
+        if let Some(path) = &self.log {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let error = result
+                .as_ref()
+                .err()
+                .map_or_else(|| "-".into(), Error::to_string);
+            let ms = start.elapsed().as_millis();
+            // a log that cannot be written must not fail the call
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{time} {ep} status={status} {ms}ms error={error}");
+            }
+        }
+        result
+    }
+}
+
+fn check_status(endpoint: &'static str, r: &Response<Body>) -> Result<(), Error> {
+    if r.headers().contains_key(endpoints::HUMAN_CHECK_HEADER) {
+        return Err(Error::HumanCheck { endpoint });
+    }
+    match r.status().as_u16() {
+        200..=299 => Ok(()),
+        401 => Err(Error::Login { endpoint }),
+        403 => Err(Error::Refused { endpoint }),
+        429 => {
+            let wait = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()?.parse().ok());
+            Err(Error::SlowDown { endpoint, wait })
+        }
+        code => Err(Error::Api {
+            endpoint,
+            code: code.into(),
+            message: "HTTP error".into(),
+        }),
+    }
+}
+
+/// `{code, msg, data: {biz_code, biz_msg, biz_data}}` to `biz_data`.
+fn unwrap<T: DeserializeOwned>(endpoint: &'static str, r: Response<Body>) -> Result<T, Error> {
+    let mut text = String::new();
+    r.into_body()
+        .into_reader()
+        .take(16 << 20)
+        .read_to_string(&mut text)
+        .map_err(|e| Error::Network {
+            endpoint,
+            message: e.to_string(),
+        })?;
+    let changed = |e: serde_json::Error| {
+        // only the field name: serde's other messages can quote the data
+        let message = e.to_string();
+        let field = match message.split_once("missing field `") {
+            Some((_, rest)) => rest.split('`').next().unwrap_or_default().to_string(),
+            None => format!("near column {}", e.column()),
+        };
+        Error::ApiChanged { endpoint, field }
+    };
+    // error replies may have null data, so look at the codes first
+    let raw: types::Envelope<Value> = serde_json::from_str(&text).map_err(changed)?;
+    let failed = |code, message| match code {
+        endpoints::INVALID_TOKEN => Error::Login { endpoint },
+        _ => Error::Api {
+            endpoint,
+            code,
+            message,
+        },
+    };
+    if raw.code != 0 {
+        return Err(failed(raw.code, raw.msg));
+    }
+    let missing = |field: &str| Error::ApiChanged {
+        endpoint,
+        field: field.into(),
+    };
+    let data = raw.data.ok_or_else(|| missing("data"))?;
+    if data.biz_code != 0 {
+        return Err(failed(data.biz_code, data.biz_msg));
+    }
+    let biz = data.biz_data.ok_or_else(|| missing("biz_data"))?;
+    serde_json::from_value(biz).map_err(changed)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut n = [0u8; 4];
+        n[1..=chunk.len()].copy_from_slice(chunk);
+        let n = u32::from_be_bytes(n);
+        for i in 0..4 {
+            let used = i <= chunk.len();
+            out.push(if used {
+                ABC[(n >> (18 - 6 * i)) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

@@ -4,7 +4,7 @@
 //! Only `code: 0` has been recorded; that `data` and `biz_data` can be null
 //! on an error is an assumption.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
 pub struct Envelope<T> {
@@ -35,6 +35,8 @@ pub struct NewSession {
 
 /// `chat_session/fetch_page`.
 #[derive(Debug, Deserialize)]
+// ponytail: read by `ds agents` (Stage 4)
+#[allow(dead_code)]
 pub struct SessionPage {
     pub chat_sessions: Vec<Session>,
     pub has_more: bool,
@@ -42,11 +44,51 @@ pub struct SessionPage {
 
 /// Also sends title_type and model_type.
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)] // same
 pub struct Session {
     pub id: String,
     pub title: Option<String>,
     pub pinned: bool,
     pub updated_at: f64,
+}
+
+/// `chat/create_pow_challenge`.
+#[derive(Debug, Deserialize)]
+pub struct PowData {
+    pub challenge: Challenge,
+}
+
+/// Also sends expire_after.
+#[derive(Debug, Deserialize)]
+pub struct Challenge {
+    pub algorithm: String,
+    pub challenge: String,
+    pub salt: String,
+    pub signature: String,
+    pub difficulty: u64,
+    pub expire_at: u64,
+    pub target_path: String,
+}
+
+/// What goes, as base64 JSON, in the proof-of-work header.
+#[derive(Serialize)]
+pub struct PowAnswer<'a> {
+    pub algorithm: &'a str,
+    pub challenge: &'a str,
+    pub salt: &'a str,
+    pub answer: u64,
+    pub signature: &'a str,
+    pub target_path: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct Completion<'a> {
+    pub chat_session_id: &'a str,
+    pub parent_message_id: Option<i64>,
+    pub prompt: &'a str,
+    pub ref_file_ids: [&'a str; 0],
+    pub thinking_enabled: bool,
+    pub search_enabled: bool,
 }
 
 #[cfg(test)]
@@ -55,6 +97,12 @@ mod tests {
 
     const CREATE: &str = include_str!("../../tests/fixtures/create_session.json");
     const LIST: &str = include_str!("../../tests/fixtures/list_sessions.json");
+
+    #[test]
+    fn pow_fixture_parses() {
+        let p: PowData = biz(include_str!("../../tests/fixtures/pow_challenge.json"));
+        assert_eq!(p.challenge.difficulty, 144000);
+    }
 
     fn biz<T: serde::de::DeserializeOwned>(json: &str) -> T {
         let e: Envelope<T> = serde_json::from_str(json).unwrap();
