@@ -147,6 +147,12 @@ limits files only, not the network or local services, so it guards against
 mistakes, not a determined attack. Your own `!` commands are not limited.
 Windows and macOS have no such limit.
 
+## Stop, rename, delete
+
+In `ds agents`, Ctrl+X asks DeepSeek to stop writing and `/continue` asks for the
+rest. `/rename TITLE` renames the open chat. `/delete` removes it from DeepSeek
+for good, after you type `/delete yes`.
+
 ## Undo
 
 `/undo` in `ds agents` takes back DeepSeek's last file change, unless the file
@@ -172,9 +178,7 @@ stays in the chat's history; start a new chat to drop it.
 ## Limits
 
 - Only the first page of the chat list is fetched.
-- Stopping a reply stops reading it; DeepSeek may still finish it.
 - Images and PDFs attach only with `ds -f FILE "question"` in direct mode, not
   in browser mode or `ds agents`.
 - A chat made on the website is loaded the first time it is opened or continued.
 - On a Mac, as on Windows, commands are not limited to their folder.
-- No deleting or renaming chats.

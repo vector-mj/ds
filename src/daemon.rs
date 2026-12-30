@@ -47,10 +47,21 @@ pub struct Work {
     /// seconds since 1970
     pub since: u64,
     run: u64,
+    /// DeepSeek's id of the reply, once it has started
+    #[serde(default)]
+    message: Option<i64>,
+    #[serde(default)]
+    browser: Option<String>,
+    /// blocks already taken from this reply before it was continued
+    #[serde(default)]
+    skip: usize,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct Chat {
+    /// blocks taken from the latest reply
+    #[serde(default)]
+    got: usize,
     pub id: String,
     pub title: String,
     pub pinned: bool,
@@ -123,6 +134,19 @@ pub enum Request {
     },
     Stop {
         chat: String,
+    },
+    Continue {
+        chat: String,
+        browser: Option<String>,
+    },
+    Rename {
+        chat: String,
+        title: String,
+        browser: Option<String>,
+    },
+    Delete {
+        chat: String,
+        browser: Option<String>,
     },
     Pin {
         chat: String,
@@ -323,7 +347,11 @@ impl State {
             step: "Thinking…".into(),
             since: now(),
             run,
+            message: None,
+            browser: None,
+            skip: 0,
         });
+        chat.got = 0;
         chat.updated = now() as f64;
         chat.broken = false;
         Ok(Job {
@@ -336,6 +364,35 @@ impl State {
             with_system,
             plain,
             browser: None,
+            files: Vec::new(),
+        })
+    }
+
+    /// Like `begin`, but for the rest of the latest reply: nothing new is said.
+    fn begin_resume(&mut self, id: &str, browser: Option<String>) -> Result<Job, String> {
+        self.can_send(Some(id))?;
+        self.next += 1;
+        let run = self.next;
+        let chat = self.chat(id)?;
+        let parent = chat.parent.ok_or("there is no reply to continue")?;
+        chat.work = Some(Work {
+            step: "Continuing…".into(),
+            since: now(),
+            run,
+            message: Some(parent),
+            browser: browser.clone(),
+            skip: chat.got,
+        });
+        Ok(Job {
+            chat: id.into(),
+            run,
+            parent: Some(parent),
+            prompt: String::new(),
+            think: false,
+            search: false,
+            with_system: false,
+            plain: false,
+            browser,
             files: Vec::new(),
         })
     }
@@ -356,6 +413,9 @@ impl State {
         match event {
             Event::Ready { message_id } => {
                 chat.parent = Some(message_id);
+                if let Some(work) = chat.work.as_mut() {
+                    work.message = Some(message_id);
+                }
                 chat.prompted |= job.with_system;
                 chat.messages.push(Msg {
                     who: Who::Reply,
@@ -365,6 +425,10 @@ impl State {
             }
             Event::Searching => step = Some("Searching…".to_string()),
             Event::Title(title) => chat.title = clean(&title),
+            Event::Incomplete => note(
+                chat,
+                "The reply is not complete: /continue asks for the rest.".into(),
+            ),
             Event::Think(text) => {
                 if let Some(m) = chat.messages.last_mut().filter(|m| m.who == Who::Reply) {
                     m.think += &clean(&text);
@@ -377,8 +441,10 @@ impl State {
                 }
                 // blocks are read from the text as sent, so prompts show it all
                 for item in reader.push(if job.plain { "" } else { &text }) {
-                    go &= !matches!(item, Item::Block(Block::Run { .. }));
-                    add(chat, &mut next, item);
+                    let run = matches!(item, Item::Block(Block::Run { .. }));
+                    if take(chat, &mut next, item) {
+                        go &= !run;
+                    }
                 }
                 step = Some(match reader.creating() {
                     Some(path) => format!("Creating {}…", clean(path)),
@@ -399,7 +465,7 @@ impl State {
             return;
         };
         for item in reader.finish() {
-            add(chat, &mut next, item);
+            take(chat, &mut next, item);
         }
         if let Some(error) = error {
             note(chat, format!("{error}\nNothing is sent again by itself."));
@@ -409,15 +475,14 @@ impl State {
         self.next = next;
     }
 
-    fn stop(&mut self, id: &str) -> Result<(), String> {
+    /// Returns the reply DeepSeek should stop writing, and by which browser.
+    fn stop(&mut self, id: &str) -> Result<Option<(i64, Option<String>)>, String> {
         let chat = self.chat(id)?;
-        if chat.work.take().is_some() {
-            note(
-                chat,
-                "Stopped here. DeepSeek may still finish the reply on the website.".into(),
-            );
-        }
-        Ok(())
+        let Some(work) = chat.work.take() else {
+            return Ok(None);
+        };
+        note(chat, "Stopped. /continue asks for the rest.".into());
+        Ok(work.message.map(|m| (m, work.browser)))
     }
 
     /// Adds web chats and refreshes the titles of known ones.
@@ -515,6 +580,19 @@ fn note(chat: &mut Chat, text: String) {
     });
 }
 
+/// `add`, unless a continued reply is repeating a block already taken.
+fn take(chat: &mut Chat, next: &mut u64, item: Item) -> bool {
+    if matches!(item, Item::Block(_)) {
+        if let Some(work) = chat.work.as_mut().filter(|w| w.skip > 0) {
+            work.skip -= 1;
+            return false;
+        }
+        chat.got += 1;
+    }
+    add(chat, next, item);
+    true
+}
+
 fn add(chat: &mut Chat, next: &mut u64, item: Item) {
     match item {
         Item::Block(block) => {
@@ -607,7 +685,14 @@ impl Server {
                     self.save();
                     reply.sent = Some(id);
                 }),
-            Request::Stop { chat } => self.state.lock().unwrap().stop(&chat),
+            Request::Stop { chat } => self.stop(&chat),
+            Request::Continue { chat, browser } => self.resume(&chat, browser),
+            Request::Rename {
+                chat,
+                title,
+                browser,
+            } => self.rename(&chat, &title, browser.as_deref()),
+            Request::Delete { chat, browser } => self.delete(&chat, browser.as_deref()),
             Request::Pin { chat } => self
                 .state
                 .lock()
@@ -653,6 +738,48 @@ impl Server {
         Ok(())
     }
 
+    fn stop(&self, id: &str) -> Result<(), String> {
+        let asked = self.state.lock().unwrap().stop(id)?;
+        let Some((message, browser)) = asked else {
+            return Ok(());
+        };
+        self.client
+            .via(window(browser.as_deref()))
+            .stop(id, message)
+            .map_err(|e| format!("DeepSeek was not told to stop: {e}"))
+    }
+
+    fn resume(self: &Arc<Self>, id: &str, browser: Option<String>) -> Result<(), String> {
+        self.load(id, browser.as_deref())?;
+        let job = self.state.lock().unwrap().begin_resume(id, browser)?;
+        let server = self.clone();
+        std::thread::spawn(move || server.work(job));
+        Ok(())
+    }
+
+    fn rename(&self, id: &str, title: &str, browser: Option<&str>) -> Result<(), String> {
+        self.client
+            .via(window(browser))
+            .rename(id, title)
+            .map_err(|e| e.to_string())?;
+        self.state.lock().unwrap().chat(id)?.title = clean(title);
+        self.save();
+        Ok(())
+    }
+
+    fn delete(&self, id: &str, browser: Option<&str>) -> Result<(), String> {
+        if self.state.lock().unwrap().chat(id)?.work.is_some() {
+            return Err("stop the reply first".into());
+        }
+        self.client
+            .via(window(browser))
+            .delete(id)
+            .map_err(|e| e.to_string())?;
+        self.state.lock().unwrap().chats.retain(|c| c.id != id);
+        self.save();
+        Ok(())
+    }
+
     fn send(
         self: &Arc<Self>,
         chat: Option<String>,
@@ -693,6 +820,9 @@ impl Server {
         let job = {
             let mut state = self.state.lock().unwrap();
             let mut job = state.begin(&id, prompt, shown, think, search, plain)?;
+            if let Some(work) = state.chat(&id)?.work.as_mut() {
+                work.browser = browser.clone();
+            }
             job.browser = browser;
             job.files = files;
             state.chat(&id)?.dir.get_or_insert(dir);
@@ -722,9 +852,12 @@ impl Server {
             files: &job.files,
         };
         let client = self.client.via(window(job.browser.as_deref()));
-        let result = client.send_message(message, &mut |event| {
-            self.state.lock().unwrap().event(&job, &mut reader, event)
-        });
+        let mut on = |event| self.state.lock().unwrap().event(&job, &mut reader, event);
+        // only a continued reply has no prompt
+        let result = match job.parent {
+            Some(parent) if job.prompt.is_empty() => client.resume(&job.chat, parent, &mut on),
+            _ => client.send_message(message, &mut on),
+        };
         self.state
             .lock()
             .unwrap()
@@ -1023,6 +1156,30 @@ mod tests {
             screen.prompt.contains("<ds-run-k3x9>"),
             "the screen still sends the rules once"
         );
+    }
+
+    #[test]
+    fn a_continued_reply_does_not_repeat_its_blocks() {
+        let mut chat = Chat {
+            work: Some(Work {
+                step: String::new(),
+                since: 0,
+                run: 1,
+                message: None,
+                browser: None,
+                skip: 1,
+            }),
+            ..Chat::default()
+        };
+        let block = || {
+            Item::Block(Block::Run {
+                command: "ls".into(),
+            })
+        };
+        let mut next = 0;
+        assert!(!take(&mut chat, &mut next, block()));
+        assert!(take(&mut chat, &mut next, block()));
+        assert_eq!((chat.actions.len(), chat.got), (1, 1));
     }
 
     #[test]

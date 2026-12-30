@@ -113,7 +113,12 @@ impl Parser {
             "response/fragments/-1/content" => {
                 self.text(v.as_str().ok_or_else(|| changed("content"))?, on)
             }
-            "response/status" => self.finished = v == "FINISHED",
+            "response/status" => {
+                if v == "INCOMPLETE" {
+                    self.emit(Event::Incomplete, on);
+                }
+                self.finished = v == "FINISHED" || v == "INCOMPLETE";
+            }
             // several changes at once; new fragments can arrive this way
             "response" => {
                 for op in v.as_array().into_iter().flatten() {
@@ -155,6 +160,18 @@ pub fn read(reply: impl BufRead, on: &mut On) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_reply_is_not_an_error() {
+        let reply = "data: {\"p\":\"response/status\",\"v\":\"INCOMPLETE\"}\n";
+        let mut got = false;
+        read(reply.as_bytes(), &mut |e| {
+            got |= matches!(e, Event::Incomplete);
+            true
+        })
+        .unwrap();
+        assert!(got);
+    }
 
     #[test]
     fn a_fragment_added_in_a_batch_is_read() {

@@ -97,8 +97,12 @@ impl fmt::Display for Error {
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    Ready { message_id: i64 },
+    Ready {
+        message_id: i64,
+    },
     Searching,
+    /// the reply ended early and DeepSeek can write the rest
+    Incomplete,
     Think(String),
     Text(String),
     Title(String),
@@ -272,6 +276,54 @@ impl Client {
             target_path: &c.target_path,
         };
         Ok(base64(&serde_json::to_vec(&header).expect("plain strings")))
+    }
+
+    /// Asks DeepSeek to stop writing a reply.
+    pub fn stop(&self, chat: &str, message: i64) -> Result<(), Error> {
+        let body = json!({ "chat_session_id": chat, "message_id": message });
+        self.done(endpoints::STOP, &body)
+    }
+
+    pub fn rename(&self, chat: &str, title: &str) -> Result<(), Error> {
+        let body = json!({ "chat_session_id": chat, "title": title });
+        self.done(endpoints::RENAME, &body)
+    }
+
+    pub fn delete(&self, chat: &str) -> Result<(), Error> {
+        let body = json!({ "chat_session_ids": [chat] });
+        self.done(endpoints::DELETE, &body)
+    }
+
+    /// Asks for the rest of a reply that stopped. The stream starts with all
+    /// of it so far.
+    pub fn resume(
+        &self,
+        chat: &str,
+        message: i64,
+        on: &mut dyn FnMut(Event) -> bool,
+    ) -> Result<(), Error> {
+        let ep = endpoints::CONTINUE;
+        let body = json!({
+            "chat_session_id": chat,
+            "message_id": message,
+            "fallback_to_resume": true,
+        });
+        self.request(ep, Payload::Json(&body), &[], |r| {
+            if r.body().mime_type() == Some("text/event-stream") {
+                return stream::read(BufReader::new(r.into_body().into_reader()), on);
+            }
+            unwrap::<Value>(ep, r)?;
+            Err(Error::ApiChanged {
+                endpoint: ep,
+                field: "content-type".into(),
+            })
+        })
+    }
+
+    /// A call whose answer is only yes or an error.
+    fn done(&self, ep: &'static str, body: &Value) -> Result<(), Error> {
+        self.request(ep, Payload::Json(body), &[], |r| unwrap::<Value>(ep, r))?;
+        Ok(())
     }
 
     /// Sends once. Never retries: that is the user's call. When `on` returns
@@ -508,7 +560,8 @@ fn unwrap<T: DeserializeOwned>(endpoint: &'static str, r: Response<Body>) -> Res
     if data.biz_code != 0 {
         return Err(failed(data.biz_code, data.biz_msg));
     }
-    let biz = data.biz_data.ok_or_else(|| missing("biz_data"))?;
+    // null for calls that only say yes; a struct still refuses it below
+    let biz = data.biz_data.unwrap_or_default();
     serde_json::from_value(biz).map_err(changed)
 }
 

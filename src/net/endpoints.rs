@@ -25,7 +25,7 @@
 //!      x-thinking-enabled
 //! GET  /file/fetch_files         query `file_ids`; status PENDING, then SUCCESS
 //!
-//! Not recorded yet: stop, logout, the next page of the list.
+//! Not recorded yet: logout, the next page of the list.
 
 pub const BASE: &str = "https://chat.deepseek.com/api/v0";
 pub const CREATE_SESSION: &str = "/chat_session/create";
@@ -61,3 +61,8 @@ pub const TOKEN_KEY: &str = "userToken";
 pub const MESSAGE_BOX: &str = "textarea";
 /// The cookies `ds login --cookies` may load.
 pub const COOKIE_DOMAIN: &str = "deepseek.com";
+
+pub const STOP: &str = "/chat/stop_stream";
+pub const CONTINUE: &str = "/chat/continue";
+pub const RENAME: &str = "/chat_session/update_title";
+pub const DELETE: &str = "/chat_session/delete";

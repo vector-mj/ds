@@ -38,6 +38,8 @@ Type in the list and press Enter to start a chat.
 In a chat, Tab on an empty box picks a code block: s saves it, r runs it.
 a asks again for a broken block.
 /system   /system resend   /think   /search
+Ctrl+X stops a reply, /continue asks for the rest.
+/rename TITLE   /delete (asks first) change the chat on DeepSeek too.
 /undo takes back the last file change   /blocks counts broken blocks
 /access [PATH | remove N]: places outside the folder that commands may use
 /allow [COMMAND | remove N]: what auto mode runs without asking
@@ -477,6 +479,44 @@ impl App {
                 self.access_command(t["/access".len()..].trim());
             }
             "/undo" => self.undo(),
+            "/continue" => match self.view.clone() {
+                Some(chat) => {
+                    let browser = self.browser.clone();
+                    self.request(Request::Continue { chat, browser });
+                }
+                None => self.status = "Open a chat first.".into(),
+            },
+            t if t == "/rename" || t.starts_with("/rename ") => {
+                let title = t["/rename".len()..].trim().to_string();
+                match self.view.clone() {
+                    Some(chat) if !title.is_empty() => {
+                        let browser = self.browser.clone();
+                        self.request(Request::Rename {
+                            chat,
+                            title,
+                            browser,
+                        });
+                    }
+                    _ => self.status = "Open a chat, then /rename NEW TITLE".into(),
+                }
+            }
+            "/delete" => {
+                self.status = match &self.open {
+                    Some(c) => format!(
+                        "\"{}\" goes from DeepSeek for good. Type /delete yes",
+                        c.title
+                    ),
+                    None => "Open a chat first.".into(),
+                };
+            }
+            "/delete yes" => match self.view.clone() {
+                Some(chat) => {
+                    self.open_chat(None);
+                    let browser = self.browser.clone();
+                    self.request(Request::Delete { chat, browser });
+                }
+                None => self.status = "Open a chat first.".into(),
+            },
             "/blocks" => {
                 self.status = match &self.open {
                     Some(c) => format!("This chat: {} blocks read, {} broken.", c.blocks, c.bad),
