@@ -1,0 +1,76 @@
+# ds
+
+A terminal client for DeepSeek's free web chat.
+
+> **Account risk.** DeepSeek's [terms of use](https://cdn.deepseek.com/policies/en-US/deepseek-terms-of-use.html)
+> restrict automated use and allow them to close accounts. Neither mode of `ds`
+> (direct requests or the browser window) is guaranteed to go unnoticed. Using a
+> spare account is safer. `ds` does not pretend to be a browser and does not
+> solve CAPTCHAs.
+
+## Install
+
+Download the program for your system from the releases page, check it against
+`SHA256SUMS`, and put it on your `PATH` as `ds` (`ds.exe` on Windows).
+
+| System | File |
+|---|---|
+| Linux x86-64 | `ds-x86_64-unknown-linux-musl` |
+| Linux ARM64 | `ds-aarch64-unknown-linux-musl` |
+| Windows x86-64 | `ds-x86_64-pc-windows-msvc.exe` |
+| Windows ARM64 | `ds-aarch64-pc-windows-msvc.exe` |
+
+On Linux, `chmod +x` it. **The Windows programs are unsigned**, so Windows
+SmartScreen may warn you before the first run.
+
+From source: `cargo build --release`.
+
+## Log in and out
+
+- `ds login` opens Chrome with its own `ds` profile. Sign in, then close the
+  window; `ds` reopens it briefly to read the login token.
+- `ds login --token` asks for the token with a hidden prompt. In your browser,
+  on chat.deepseek.com, it is the `userToken` entry in local storage. This works
+  without a desktop.
+- `ds login --cookies FILE` loads DeepSeek cookies (`cookies.txt` or JSON) into
+  the Chrome profile and reads the token from the site.
+- `ds logout` removes the token, the Chrome profile and the saved chats, and
+  keeps your `system.md`. It does **not** end the session at DeepSeek; do that
+  on the website.
+
+Files live in `~/.config/ds` (`%APPDATA%\ds` on Windows).
+
+## Use
+
+```
+ds "question"                    # new chat, streams the answer, exits
+ds -f main.rs "explain this"     # with a file or folder (or @path in the question)
+cat error.log | ds "why?"        # with piped text
+ds agents                        # all your chats; press ? for the keys
+ds doctor                        # which DeepSeek call is broken, if any
+```
+
+`--browser` sends through a real Chrome window, where you can solve any human
+check. It needs a desktop. `--debug` logs each call to `debug.log`.
+
+`system.md` in the config folder holds your own instructions; `/system` edits it.
+
+## Approvals
+
+**A command from a reply never runs without your `y`.** You see the exact text,
+one command at a time, also in auto mode. No flag, setting or environment
+variable skips this, and without a terminal the answer is no.
+
+Auto mode (`Shift+Tab`, off by default) only lets new, non-hidden files be
+written without asking. Edits, overwrites and hidden files always ask. Paths
+outside the folder the chat started in, and anything inside `.git`, are refused.
+`ds "question"` never writes files or runs commands.
+
+## Limits
+
+- Chats started on the website are listed, but their history cannot be loaded or
+  continued yet.
+- Only the first page of the chat list is fetched.
+- Stopping a reply stops reading it; DeepSeek may still finish it.
+- PDFs and images cannot be attached.
+- No macOS builds, and no deleting or renaming chats.
