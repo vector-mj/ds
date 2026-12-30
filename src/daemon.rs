@@ -150,6 +150,7 @@ pub enum Request {
     },
     Pin {
         chat: String,
+        browser: Option<String>,
     },
     Resolve {
         chat: String,
@@ -492,6 +493,7 @@ impl State {
             match self.chats.iter_mut().find(|c| c.id == s.id) {
                 Some(chat) => {
                     chat.title = title;
+                    chat.pinned = s.pinned;
                     chat.updated = chat.updated.max(s.updated_at);
                 }
                 None => self.chats.push(Chat {
@@ -693,12 +695,7 @@ impl Server {
                 browser,
             } => self.rename(&chat, &title, browser.as_deref()),
             Request::Delete { chat, browser } => self.delete(&chat, browser.as_deref()),
-            Request::Pin { chat } => self
-                .state
-                .lock()
-                .unwrap()
-                .chat(&chat)
-                .map(|c| c.pinned = !c.pinned),
+            Request::Pin { chat, browser } => self.pin(&chat, browser.as_deref()),
             Request::Resolve {
                 chat,
                 id,
@@ -754,6 +751,17 @@ impl Server {
         let job = self.state.lock().unwrap().begin_resume(id, browser)?;
         let server = self.clone();
         std::thread::spawn(move || server.work(job));
+        Ok(())
+    }
+
+    fn pin(&self, id: &str, browser: Option<&str>) -> Result<(), String> {
+        let pinned = !self.state.lock().unwrap().chat(id)?.pinned;
+        self.client
+            .via(window(browser))
+            .pin(id, pinned)
+            .map_err(|e| e.to_string())?;
+        self.state.lock().unwrap().chat(id)?.pinned = pinned;
+        self.save();
         Ok(())
     }
 

@@ -294,6 +294,11 @@ impl Client {
         self.done(endpoints::DELETE, &body)
     }
 
+    pub fn pin(&self, chat: &str, pinned: bool) -> Result<(), Error> {
+        let body = json!({ "chat_session_ids": [chat], "pinned": pinned });
+        self.done(endpoints::PIN, &body)
+    }
+
     /// Asks for the rest of a reply that stopped. The stream starts with all
     /// of it so far.
     pub fn resume(

@@ -66,3 +66,4 @@ pub const STOP: &str = "/chat/stop_stream";
 pub const CONTINUE: &str = "/chat/continue";
 pub const RENAME: &str = "/chat_session/update_title";
 pub const DELETE: &str = "/chat_session/delete";
+pub const PIN: &str = "/chat_session/batch_update_pinned";

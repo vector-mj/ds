@@ -39,7 +39,7 @@ In a chat, Tab on an empty box picks a code block: s saves it, r runs it.
 a asks again for a broken block.
 /system   /system resend   /think   /search
 Ctrl+X stops a reply, /continue asks for the rest.
-/rename TITLE   /delete (asks first) change the chat on DeepSeek too.
+Ctrl+T pins; /rename TITLE and /delete (asks first) too, all on DeepSeek.
 /undo takes back the last file change   /blocks counts broken blocks
 /access [PATH | remove N]: places outside the folder that commands may use
 /allow [COMMAND | remove N]: what auto mode runs without asking
@@ -816,7 +816,8 @@ impl App {
             }
             KeyCode::Char('t') if ctrl => {
                 if let Some(chat) = self.view.clone().or_else(|| self.selected_id()) {
-                    self.request(Request::Pin { chat });
+                    let browser = self.browser.clone();
+                    self.request(Request::Pin { chat, browser });
                 }
             }
             KeyCode::Char('x') if ctrl => {

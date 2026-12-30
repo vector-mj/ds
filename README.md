@@ -147,10 +147,11 @@ limits files only, not the network or local services, so it guards against
 mistakes, not a determined attack. Your own `!` commands are not limited.
 Windows and macOS have no such limit.
 
-## Stop, rename, delete
+## Stop, pin, rename, delete
 
 In `ds agents`, Ctrl+X asks DeepSeek to stop writing and `/continue` asks for the
-rest. `/rename TITLE` renames the open chat. `/delete` removes it from DeepSeek
+rest. Ctrl+T pins or unpins a chat on DeepSeek. `/rename TITLE`
+renames the open chat. `/delete` removes it from DeepSeek
 for good, after you type `/delete yes`.
 
 ## Undo
