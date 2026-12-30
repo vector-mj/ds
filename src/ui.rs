@@ -17,6 +17,7 @@ use ratatui::widgets::{Block as Frame_, Borders, Clear, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::actions::{self, Change, Running, visible};
+use crate::allow::Allow;
 use crate::blocks::{self, Block};
 use crate::daemon::{self, Action, Chat, Reply, Request, Row, Who};
 use crate::{context, store};
@@ -36,6 +37,7 @@ Type in the list and press Enter to start a chat.
 In a chat, Tab on an empty box picks a code block: s saves it, r runs it.
 a asks again for a broken block.
 /system   /system resend   /think   /search
+/allow [COMMAND | remove N]: what auto mode runs without asking
 /skills lists, /skill NAME... (Tab completes) sends with your next message";
 
 /// A question waiting for `y`.
@@ -73,6 +75,8 @@ struct App {
     saving: Option<String>,
     /// The attachments last listed; Enter again sends them.
     listed: String,
+    /// The running command started without a question.
+    auto_ran: bool,
     /// Skills waiting for the next message, and the chat they were picked in.
     skills: (Option<String>, Vec<String>),
     tick: usize,
@@ -109,6 +113,7 @@ pub fn run(debug: bool, browser: Option<String>) -> Result<(), String> {
         picked: None,
         saving: None,
         listed: String::new(),
+        auto_ran: false,
         skills: Default::default(),
         tick: 0,
         quit: false,
@@ -271,6 +276,9 @@ impl App {
             return;
         };
         let ask = match &block {
+            Block::Run { command } if self.auto && self.allows(command) => {
+                return self.run_allowed(id, command.clone());
+            }
             Block::Run { command } => Ask::Run(Some(id), command.clone()),
             Block::Read { path } => Ask::Read(id, path.clone()),
             Block::File { .. } | Block::Edit { .. } => match actions::plan(&self.root(), &block) {
@@ -289,7 +297,17 @@ impl App {
 
     fn write(&mut self, id: Option<u64>, change: Change) {
         let note = match change.write(&self.root()) {
-            Ok(()) => change.summary(),
+            Ok(()) => {
+                let marked = self.change_allow(|list, dir| {
+                    list.edited(dir);
+                    Ok(())
+                });
+                // not remembered: auto mode could run the changed code unasked
+                if !marked {
+                    self.auto = false;
+                }
+                change.summary()
+            }
             Err(why) => {
                 self.results
                     .push(format!("That change could not be applied: {why}"));
@@ -342,6 +360,11 @@ impl App {
                     }
                     return;
                 }
+                self.change_allow(|list, dir| {
+                    list.approved(dir);
+                    Ok(())
+                });
+                self.auto_ran = false;
                 match actions::start(&self.root(), &command) {
                     Ok(running) => self.running = Some((id, command, running)),
                     Err(why) => match id {
@@ -368,7 +391,8 @@ impl App {
             return;
         };
         let (id, command, _) = self.running.take().expect("just checked");
-        let report = format!("Ran `{command}` ({status}):\n```\n{output}\n```");
+        let ran = if self.auto_ran { "Auto-ran" } else { "Ran" };
+        let report = format!("{ran} `{command}` ({status}):\n```\n{output}\n```");
         let note = visible(&report);
         self.results.push(report);
         // no action has id 0: the output is only noted in the chat
@@ -437,6 +461,9 @@ impl App {
             t if t == "/skills" || t == "/skill" || t.starts_with("/skill ") => {
                 self.pick_skills(t.split_whitespace().skip(1).collect());
             }
+            t if t == "/allow" || t.starts_with("/allow ") => {
+                self.allow_command(t["/allow".len()..].trim());
+            }
             "/system resend" => match self.view.clone() {
                 Some(chat) => {
                     self.request(Request::ResendSystem { chat });
@@ -497,6 +524,66 @@ impl App {
         }
     }
 
+    fn allows(&self, command: &str) -> bool {
+        Allow::file().is_ok_and(|f| Allow::load(&f).runs(&self.root(), command))
+    }
+
+    fn run_allowed(&mut self, id: u64, command: String) {
+        match actions::start(&self.root(), &command) {
+            Ok(running) => {
+                self.status = visible(&format!("auto-ran: {command}"));
+                self.auto_ran = true;
+                self.running = Some((Some(id), command, running));
+            }
+            Err(why) => self.resolve(id, why),
+        }
+    }
+
+    /// Changes the saved allow list; false, with the reason shown, if it failed.
+    fn change_allow(
+        &mut self,
+        change: impl FnOnce(&mut Allow, &Path) -> Result<(), String>,
+    ) -> bool {
+        let root = self.root();
+        let done = Allow::file().and_then(|file| {
+            let mut list = Allow::load(&file);
+            change(&mut list, &root)?;
+            list.save(&file)
+        });
+        match done {
+            Ok(()) => true,
+            Err(why) => {
+                self.status = visible(&why);
+                false
+            }
+        }
+    }
+
+    /// `/allow`, `/allow COMMAND`, `/allow remove N`, for the chat's folder.
+    fn allow_command(&mut self, rest: &str) {
+        if rest.is_empty() {
+            let root = self.root();
+            let list = Allow::file().map(|f| Allow::load(&f)).unwrap_or_default();
+            let here: Vec<String> = list
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.dir == root)
+                .map(|(i, e)| format!("{}. {}", i + 1, e.command))
+                .collect();
+            self.status = match here.is_empty() {
+                true => "Nothing is allowed here. /allow COMMAND adds one.".into(),
+                false => visible(&format!("Allowed here: {}", here.join("  "))),
+            };
+        } else if let Some(number) = rest.strip_prefix("remove ") {
+            if self.change_allow(|list, _| list.remove(number.trim()).map(drop)) {
+                self.status = "Removed.".into();
+            }
+        } else if self.change_allow(|list, dir| list.add(dir, rest)) {
+            self.status = visible(&format!("Auto mode now runs without asking: {rest}"));
+        }
+    }
+
     fn run_typed(&mut self, command: &str) {
         if self.view.is_none() {
             self.status = "Open a chat to run !commands.".into();
@@ -507,6 +594,7 @@ impl App {
         } else if !command.is_empty() {
             match actions::start(&self.root(), command) {
                 Ok(running) => {
+                    self.auto_ran = false;
                     self.running = Some((None, command.into(), running));
                     self.input.clear();
                     self.status.clear();
@@ -760,6 +848,19 @@ impl App {
         {
             return;
         }
+        // `a`: run it, and let auto mode run it from now on
+        if let (KeyCode::Char('a'), Some((Ask::Run(Some(_), command), _))) = (key.code, &self.ask)
+            && key.modifiers.is_empty()
+        {
+            let command = command.clone();
+            if !self.change_allow(|list, dir| list.add(dir, &command)) {
+                return; // the question stays
+            }
+            if let Some((ask, _)) = self.ask.take() {
+                self.answer(ask, true);
+            }
+            return;
+        }
         let yes = match key.code {
             KeyCode::Char(c)
                 if !key
@@ -962,7 +1063,11 @@ impl App {
                 String::new(),
                 format!("Send {} to DeepSeek? [y/N]", visible(path)),
             ),
-            Ask::Run(_, command) => (command.clone(), "Run? [y/N]".to_string()),
+            Ask::Run(id, command) => {
+                let always = id.is_some() && actions::dangers(command).is_empty();
+                let keys = if always { "y/N/a=always" } else { "y/N" };
+                (command.clone(), format!("Run? [{keys}]"))
+            }
             Ask::SendResults => (
                 self.results.join("\n\n"),
                 "Send this to DeepSeek? [y/N]".to_string(),

@@ -62,6 +62,7 @@ pub fn forget() -> Vec<String> {
     for name in [
         "token",
         "chats.json",
+        "allow.json",
         "daemon",
         "ds.sock",
         "debug.log",

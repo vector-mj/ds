@@ -82,6 +82,13 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     if full == root {
         return refuse("not a file");
     }
+    // the login and the allow list are out of DeepSeek's reach
+    if crate::store::dir()
+        .and_then(|d| d.canonicalize())
+        .is_ok_and(|own| full.starts_with(own))
+    {
+        return refuse("inside the ds folder");
+    }
     Ok(full)
 }
 

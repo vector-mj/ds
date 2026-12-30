@@ -109,6 +109,24 @@ A command DeepSeek asks to run gets a red `⚠ DANGER` line above `Run?` when it
 words suggest it deletes, overwrites, sends data, needs administrator rights and
 the like. It is a hint, not a filter: read the command even without it.
 
+## Commands that run without asking
+
+Answer `a` at `Run? [y/N/a=always]` to run a command and allow it from then on,
+in that folder. In auto mode (Shift+Tab) an allowed command then runs with no
+question, shown as `Auto-ran`; its output is still only sent after you agree.
+
+```
+/allow                 # what is allowed here
+/allow cargo test      # that exact command
+/allow git log *       # anything starting so, without ; | & > < $ ( )
+/allow remove 2
+ds allow               # all folders; also ds allow remove 2
+```
+
+A command marked `⚠ DANGER` is always asked, and so is the next command after
+DeepSeek changes a file there. An allowed command runs code from your project, so
+use this only where you could undo damage.
+
 ## Skills
 
 Instructions you can add to a chat: one Markdown file per skill in

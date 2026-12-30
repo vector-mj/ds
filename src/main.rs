@@ -1,4 +1,5 @@
 mod actions;
+mod allow;
 mod blocks;
 mod context;
 mod daemon;
@@ -21,6 +22,7 @@ const USAGE: &str = "usage: ds [-f PATH]... question...   (also reads piped text
        ds ls (or ds list)       list the chats to continue
        ds agents
        ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
+       ds allow [remove N]      commands auto mode runs without asking
        -k NAME sends a skill along (repeat for more); `ds skills` lists them.
        -t/--think turns DeepThink on, -s/--search turns Search on.
        --debug logs each call. --browser [NAME] uses a real browser window: chrome (default), chromium,
@@ -47,6 +49,8 @@ fn main() -> ExitCode {
         ["logout"] => logout(),
         ["ls" | "list"] => list(debug, browser),
         ["skills"] => list_skills(),
+        ["allow"] => allowed(None),
+        ["allow", "remove", number] => allowed(Some(number)),
         ["doctor"] => doctor(debug, &browser, false),
         ["doctor", "--send"] => doctor(debug, &browser, true),
         ["agents"] => client(debug).and_then(|_| ui::run(debug, browser.clone())),
@@ -261,6 +265,24 @@ fn list(debug: bool, browser: Option<String>) -> Result<(), String> {
             chat.code,
             clean(&chat.title).replace('\n', " ")
         );
+    }
+    Ok(())
+}
+
+/// `ds allow`: what auto mode runs without asking.
+fn allowed(remove: Option<&str>) -> Result<(), String> {
+    let file = allow::Allow::file()?;
+    let mut list = allow::Allow::load(&file);
+    let mut out = io::stdout();
+    if let Some(number) = remove {
+        let gone = list.remove(number)?;
+        list.save(&file)?;
+        let _ = writeln!(out, "removed: {}", clean(&gone.command));
+        return Ok(());
+    }
+    for (i, e) in list.entries.iter().enumerate() {
+        let dir = e.dir.display().to_string();
+        let _ = writeln!(out, "{}  {}  ({})", i + 1, clean(&e.command), clean(&dir));
     }
     Ok(())
 }
