@@ -144,6 +144,13 @@ limits files only, not the network or local services, so it guards against
 mistakes, not a determined attack. Your own `!` commands are not limited.
 Windows has no such limit.
 
+## Undo
+
+`/undo` in `ds agents` takes back DeepSeek's last file change, unless the file
+has changed since. It remembers changes only until you close `ds agents`, and it
+does not undo what commands did. `/blocks` shows how many blocks of this chat
+arrived broken.
+
 ## Skills
 
 Instructions you can add to a chat: one Markdown file per skill in

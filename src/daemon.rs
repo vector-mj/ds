@@ -57,6 +57,11 @@ pub struct Chat {
     pub updated: f64,
     /// Marks this chat's blocks.
     pub code: String,
+    /// Blocks read, and those cut off or malformed.
+    #[serde(default)]
+    pub blocks: u32,
+    #[serde(default)]
+    pub bad: u32,
     /// Skills sent in this chat.
     #[serde(default)]
     pub skills: Vec<String>,
@@ -140,6 +145,18 @@ pub struct Reply {
     pub error: Option<String>,
     /// The chat a `Send` went to.
     pub sent: Option<String>,
+    /// Which build of ds answered.
+    #[serde(default)]
+    pub build: u64,
+}
+
+/// When this program's file was written, near enough to tell an upgrade.
+fn build() -> u64 {
+    std::env::current_exe()
+        .and_then(|p| p.metadata()?.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -499,10 +516,12 @@ fn note(chat: &mut Chat, text: String) {
 fn add(chat: &mut Chat, next: &mut u64, item: Item) {
     match item {
         Item::Block(block) => {
+            chat.blocks += 1;
             *next += 1;
             chat.actions.push(Action { id: *next, block });
         }
         Item::Broken(why) => {
+            chat.bad += 1;
             chat.broken = true;
             note(
                 chat,
@@ -526,6 +545,8 @@ struct Server {
     client: Client,
     file: PathBuf,
     used: Mutex<Instant>,
+    /// Taken at start: the file may be replaced while running.
+    build: u64,
     /// Chats whose history was already asked for.
     tried: Mutex<std::collections::HashSet<String>>,
 }
@@ -608,6 +629,7 @@ impl Server {
             Request::Quit => Ok(()),
         };
         reply.error = result.err();
+        reply.build = self.build;
         let mut state = self.state.lock().unwrap();
         reply.open = open.and_then(|id| state.chat(&id).ok().cloned());
         reply.rows = state.rows();
@@ -775,8 +797,21 @@ pub fn call(request: Request) -> io::Result<Reply> {
 
 /// Starts the background process if none answers.
 pub fn ensure(debug: bool) -> Result<(), String> {
-    if call(Request::State { open: None }).is_ok() {
-        return Ok(());
+    if let Ok(running) = call(Request::State { open: None }) {
+        if running.build == build() {
+            return Ok(());
+        }
+        if running.rows.iter().any(|r| r.working.is_some()) {
+            eprintln!("an older ds is still working in the background; it restarts when done");
+            return Ok(());
+        }
+        let _ = call(Request::Quit);
+        for _ in 0..50 {
+            if call(Request::State { open: None }).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     let mut command =
         std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
@@ -826,6 +861,7 @@ pub fn serve(client: Client) -> io::Result<()> {
     let file = store::dir()?.join("chats.json");
     let server = Arc::new(Server {
         tried: Mutex::default(),
+        build: build(),
         state: Mutex::new(State::load(&file)),
         client,
         file,

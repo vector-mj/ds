@@ -38,6 +38,7 @@ Type in the list and press Enter to start a chat.
 In a chat, Tab on an empty box picks a code block: s saves it, r runs it.
 a asks again for a broken block.
 /system   /system resend   /think   /search
+/undo takes back the last file change   /blocks counts broken blocks
 /access [PATH | remove N]: places outside the folder that commands may use
 /allow [COMMAND | remove N]: what auto mode runs without asking
 /skills lists, /skill NAME... (Tab completes) sends with your next message";
@@ -77,6 +78,8 @@ struct App {
     saving: Option<String>,
     /// The attachments last listed; Enter again sends them.
     listed: String,
+    /// DeepSeek's file changes, newest last, each with its folder.
+    changes: Vec<(PathBuf, Change)>,
     /// The running command started without a question.
     auto_ran: bool,
     /// Skills waiting for the next message, and the chat they were picked in.
@@ -115,6 +118,7 @@ pub fn run(debug: bool, browser: Option<String>) -> Result<(), String> {
         picked: None,
         saving: None,
         listed: String::new(),
+        changes: Vec::new(),
         auto_ran: false,
         skills: Default::default(),
         tick: 0,
@@ -298,7 +302,8 @@ impl App {
     }
 
     fn write(&mut self, id: Option<u64>, change: Change) {
-        let note = match change.write(&self.root()) {
+        let root = self.root();
+        let note = match change.write(&root) {
             Ok(()) => {
                 let marked = self.change_allow(|list, dir| {
                     list.edited(dir);
@@ -308,7 +313,9 @@ impl App {
                 if !marked {
                     self.auto = false;
                 }
-                change.summary()
+                let note = change.summary();
+                self.changes.push((root, change));
+                note
             }
             Err(why) => {
                 self.results
@@ -469,6 +476,13 @@ impl App {
             t if t == "/access" || t.starts_with("/access ") => {
                 self.access_command(t["/access".len()..].trim());
             }
+            "/undo" => self.undo(),
+            "/blocks" => {
+                self.status = match &self.open {
+                    Some(c) => format!("This chat: {} blocks read, {} broken.", c.blocks, c.bad),
+                    None => "Open a chat first.".into(),
+                };
+            }
             "/system resend" => match self.view.clone() {
                 Some(chat) => {
                     self.request(Request::ResendSystem { chat });
@@ -615,6 +629,22 @@ impl App {
         } else if self.change_allow(|list, dir| list.add(dir, rest)) {
             self.status = visible(&format!("Auto mode now runs without asking: {rest}"));
         }
+    }
+
+    fn undo(&mut self) {
+        let Some((root, change)) = self.changes.pop() else {
+            self.status = "Nothing to undo since ds agents started.".into();
+            return;
+        };
+        self.status = match change.undo(&root) {
+            Ok(()) => {
+                // DeepSeek should hear that its change is gone
+                self.results
+                    .push(format!("The user undid your change to {}.", change.path));
+                visible(&format!("Undone: {}", change.path))
+            }
+            Err(why) => visible(&why),
+        };
     }
 
     fn run_typed(&mut self, command: &str) {

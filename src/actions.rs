@@ -186,6 +186,25 @@ impl Change {
     }
 
     /// Temp file then rename. Fails if the file changed since it was shown.
+    /// Puts the file back, unless it has changed since `write`.
+    pub fn undo(&self, root: &Path) -> Result<(), String> {
+        match &self.before {
+            Some(before) => Change {
+                path: self.path.clone(),
+                full: self.full.clone(),
+                before: Some(self.after.clone()),
+                after: before.clone(),
+            }
+            .write(root),
+            None if resolve(root, &self.path)? == self.full
+                && std::fs::read_to_string(&self.full).ok().as_ref() == Some(&self.after) =>
+            {
+                std::fs::remove_file(&self.full).map_err(|e| format!("{}: {e}", self.path))
+            }
+            None => Err(format!("{}: changed meanwhile, not removed", self.path)),
+        }
+    }
+
     pub fn write(&self, root: &Path) -> Result<(), String> {
         let fail = |e: std::io::Error| format!("{}: {e}", self.path);
         if resolve(root, &self.path)? != self.full
@@ -493,6 +512,27 @@ mod tests {
             old: old.into(),
             new: "new".into(),
         }
+    }
+
+    #[test]
+    fn undo_puts_files_back() {
+        let root = std::env::temp_dir().join(format!("ds-undo-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = |content: &str| Block::File {
+            path: "a.txt".into(),
+            content: content.into(),
+        };
+        let read = || std::fs::read_to_string(root.join("a.txt")).ok();
+        let made = plan(&root, &file("one\n")).unwrap();
+        made.write(&root).unwrap();
+        let changed = plan(&root, &file("two\n")).unwrap();
+        changed.write(&root).unwrap();
+        assert!(made.undo(&root).is_err(), "changed since");
+        changed.undo(&root).unwrap();
+        assert_eq!(read().as_deref(), Some("one\n"));
+        made.undo(&root).unwrap();
+        assert_eq!(read(), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
