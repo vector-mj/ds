@@ -89,7 +89,9 @@ pub enum Request {
     State {
         open: Option<String>,
     },
-    Refresh,
+    Refresh {
+        browser: Option<String>,
+    },
     Send {
         chat: Option<String>,
         prompt: String,
@@ -97,7 +99,7 @@ pub enum Request {
         dir: PathBuf,
         think: bool,
         search: bool,
-        browser: bool,
+        browser: Option<String>,
     },
     Stop {
         chat: String,
@@ -172,7 +174,7 @@ struct Job {
     think: bool,
     search: bool,
     with_system: bool,
-    browser: bool,
+    browser: Option<String>,
 }
 
 #[derive(Default)]
@@ -277,7 +279,7 @@ impl State {
             think,
             search,
             with_system,
-            browser: false,
+            browser: None,
         })
     }
 
@@ -473,6 +475,12 @@ fn add(chat: &mut Chat, next: &mut u64, item: Item) {
     }
 }
 
+/// A name that is not a browser's never becomes a folder name.
+fn window(name: Option<&str>) -> Option<crate::net::Browser> {
+    let name = name.filter(|n| crate::net::known_browser(n))?;
+    Some(crate::net::Browser::new(name, store::profile(name).ok()?))
+}
+
 struct Server {
     state: Mutex<State>,
     client: Client,
@@ -493,14 +501,14 @@ impl Server {
         };
         let result: Result<(), String> = match request {
             Request::State { .. } => Ok(()),
-            Request::Refresh => {
-                self.client
-                    .list_sessions()
-                    .map_err(|e| e.to_string())
-                    .map(|sessions| {
-                        self.state.lock().unwrap().merge(sessions);
-                    })
-            }
+            Request::Refresh { browser } => self
+                .client
+                .via(window(browser.as_deref()))
+                .list_sessions()
+                .map_err(|e| e.to_string())
+                .map(|sessions| {
+                    self.state.lock().unwrap().merge(sessions);
+                }),
             Request::Send {
                 chat,
                 prompt,
@@ -548,13 +556,17 @@ impl Server {
         prompt: &str,
         shown: &str,
         dir: PathBuf,
-        (think, search, browser): (bool, bool, bool),
+        (think, search, browser): (bool, bool, Option<String>),
     ) -> Result<String, String> {
         let id = match chat {
             Some(id) => id,
             None => {
                 self.state.lock().unwrap().can_send(None)?;
-                let id = self.client.create_session().map_err(|e| e.to_string())?;
+                let id = self
+                    .client
+                    .via(window(browser.as_deref()))
+                    .create_session()
+                    .map_err(|e| e.to_string())?;
                 self.state.lock().unwrap().chats.push(Chat {
                     id: id.clone(),
                     title: shown
@@ -593,18 +605,15 @@ impl Server {
             .map(|c| c.code.clone())
             .unwrap_or_default();
         let mut reader = Reader::new(&code);
-        let profile = job.browser.then(store::profile).transpose();
-        // no folder is already an error everywhere else: fall back to direct
-        let profile = profile.ok().flatten();
         let message = Message {
             chat: &job.chat,
             parent: job.parent,
             prompt: &job.prompt,
             think: job.think,
             search: job.search,
-            browser: profile.as_deref(),
         };
-        let result = self.client.send_message(message, &mut |event| {
+        let client = self.client.via(window(job.browser.as_deref()));
+        let result = client.send_message(message, &mut |event| {
             self.state.lock().unwrap().event(&job, &mut reader, event)
         });
         self.state
@@ -765,7 +774,10 @@ pub fn serve(client: Client) -> io::Result<()> {
             }
             *server.used.lock().unwrap() = Instant::now();
             let quit = matches!(envelope.request, Request::Quit);
-            let changes = !matches!(envelope.request, Request::State { .. } | Request::Refresh);
+            let changes = !matches!(
+                envelope.request,
+                Request::State { .. } | Request::Refresh { .. }
+            );
             let reply = server.handle(envelope.request);
             if changes {
                 server.save();

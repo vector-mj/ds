@@ -18,24 +18,31 @@ use net::{Client, Event, Message};
 const USAGE: &str = "usage: ds [-f PATH]... \"question\"   (also reads piped text)
        ds agents
        ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
-       --debug logs each call. --browser sends through a real Chrome window.";
+       --debug logs each call. --browser [NAME] uses a real browser window: chrome (default), chromium,
+       edge, brave, vivaldi, opera or firefox.";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let debug = args.iter().any(|a| a == "--debug");
-    let browser = args.iter().any(|a| a == "--browser");
-    args.retain(|a| a != "--debug" && a != "--browser");
+    args.retain(|a| a != "--debug");
+    let browser = match take_browser(&mut args) {
+        Ok(browser) => browser,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match words[..] {
-        ["login"] => sign_in(net::browser_login),
+        ["login"] => sign_in(&browser, net::browser_login),
         ["login", "--token"] => login(),
         ["login", "--cookies", file] => {
-            sign_in(|profile| net::cookie_login(profile, Path::new(file)))
+            sign_in(&browser, |b| net::cookie_login(b, Path::new(file)))
         }
         ["logout"] => logout(),
-        ["doctor"] => doctor(debug, false),
-        ["doctor", "--send"] => doctor(debug, true),
-        ["agents"] => client(debug).and_then(|_| ui::run(debug, browser)),
+        ["doctor"] => doctor(debug, &browser, false),
+        ["doctor", "--send"] => doctor(debug, &browser, true),
+        ["agents"] => client(debug).and_then(|_| ui::run(debug, browser.clone())),
         ["__daemon"] => client(debug).and_then(|c| daemon::serve(c).map_err(|e| e.to_string())),
         ["login" | "logout" | "doctor" | "agents" | "__daemon", ..] => Err(USAGE.to_string()),
         _ => ask(debug, browser, &words),
@@ -47,6 +54,28 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Removes `--browser [NAME]` or `--browser=NAME`. A word that is not a
+/// browser's name after a bare `--browser` belongs to the question.
+fn take_browser(args: &mut Vec<String>) -> Result<Option<String>, String> {
+    let is_flag = |a: &String| a == "--browser" || a.starts_with("--browser=");
+    let Some(at) = args.iter().take_while(|a| *a != "--").position(is_flag) else {
+        return Ok(None);
+    };
+    let flag = args.remove(at);
+    let name = match flag.strip_prefix("--browser=") {
+        Some(name) if net::known_browser(name) => name.to_string(),
+        Some(name) => return Err(format!("unknown browser {name:?}\n{USAGE}")),
+        None if args.get(at).is_some_and(|w| net::known_browser(w)) => args.remove(at),
+        None => "chrome".into(),
+    };
+    Ok(Some(name))
+}
+
+fn window(name: &str) -> Result<net::Browser, String> {
+    let profile = store::profile(name).map_err(|e| e.to_string())?;
+    Ok(net::Browser::new(name, profile))
 }
 
 /// Splits `-f PATH` from the question; `@path` words also attach.
@@ -87,7 +116,7 @@ fn client(debug: bool) -> Result<Client, String> {
 }
 
 /// One question, one new chat. Never writes files or runs commands.
-fn ask(debug: bool, browser: bool, words: &[&str]) -> Result<(), String> {
+fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), String> {
     let (files, question) = parse(words)?;
     let mut parts = Vec::new();
     for file in files {
@@ -114,10 +143,7 @@ fn ask(debug: bool, browser: bool, words: &[&str]) -> Result<(), String> {
         return Err(USAGE.into());
     }
     let client = client(debug)?;
-    let profile = match browser {
-        true => Some(store::profile().map_err(|e| e.to_string())?),
-        false => None,
-    };
+    let client = client.via(browser.as_deref().map(window).transpose()?);
     let mut prompt = context::prompt(&parts, &question);
     if let Some(system) = store::system_prompt() {
         prompt = format!("{system}\n\n{prompt}");
@@ -154,7 +180,6 @@ fn ask(debug: bool, browser: bool, words: &[&str]) -> Result<(), String> {
         prompt: &prompt,
         think: false,
         search: false,
-        browser: profile.as_deref(),
     };
     let mut out = io::stdout();
     let mut at_line_start = true;
@@ -226,9 +251,12 @@ fn login() -> Result<(), String> {
 }
 
 /// Signs in through the Chrome profile and keeps only the token.
-fn sign_in(browser: impl FnOnce(&Path) -> Result<String, net::Error>) -> Result<(), String> {
-    let profile = store::profile().map_err(|e| e.to_string())?;
-    let entry = browser(&profile).map_err(|e| e.to_string())?;
+fn sign_in(
+    browser: &Option<String>,
+    with: impl FnOnce(&net::Browser) -> Result<String, net::Error>,
+) -> Result<(), String> {
+    let window = window(browser.as_deref().unwrap_or("chrome"))?;
+    let entry = with(&window).map_err(|e| e.to_string())?;
     let token =
         store::clean_token(&entry).ok_or("The site holds no login token; nothing was saved.")?;
     store::save_token(&token).map_err(|e| format!("could not save the login: {e}"))?;
@@ -244,7 +272,7 @@ fn logout() -> Result<(), String> {
     println!("DeepSeek was not told: end the session on the website to cancel the token.");
     if failed.is_empty() {
         println!(
-            "Removed the saved login, the Chrome profile and the saved chats. system.md is kept."
+            "Removed the saved login, the browser profiles and the saved chats. system.md is kept."
         );
         Ok(())
     } else {
@@ -253,8 +281,8 @@ fn logout() -> Result<(), String> {
 }
 
 /// Stops at the first broken call.
-fn doctor(debug: bool, send: bool) -> Result<(), String> {
-    let client = client(debug)?;
+fn doctor(debug: bool, browser: &Option<String>, send: bool) -> Result<(), String> {
+    let client = client(debug)?.via(browser.as_deref().map(window).transpose()?);
     println!("login: saved token found");
     let sessions = client.list_sessions().map_err(|e| e.to_string())?;
     println!(
@@ -277,7 +305,6 @@ fn doctor(debug: bool, send: bool) -> Result<(), String> {
         prompt: "Reply with the single word: ok",
         think: false,
         search: false,
-        browser: None,
     };
     client
         .send_message(message, &mut |e| {
@@ -308,6 +335,23 @@ mod tests {
         assert_eq!(question, "what @Cargo.toml @nobody -x");
         assert!(parse(&["--nope"]).is_err());
         assert!(parse(&["-f"]).is_err());
+    }
+
+    #[test]
+    fn browser_flag() {
+        let take = |words: &[&str]| {
+            let mut args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            take_browser(&mut args).map(|b| (b, args.join(" ")))
+        };
+        let some = |b: &str, rest: &str| Ok((Some(b.to_string()), rest.to_string()));
+        assert_eq!(take(&["--browser", "firefox", "hi"]), some("firefox", "hi"));
+        assert_eq!(take(&["--browser=edge", "hi"]), some("edge", "hi"));
+        assert_eq!(take(&["--browser", "why?"]), some("chrome", "why?"));
+        assert_eq!(
+            take(&["--", "--browser"]),
+            Ok((None, "-- --browser".into()))
+        );
+        assert!(take(&["--browser=lynx"]).is_err());
     }
 
     #[test]

@@ -27,14 +27,14 @@ From source: `cargo build --release`.
 
 ## Log in and out
 
-- `ds login` opens Chrome with its own `ds` profile. Sign in, then close the
+- `ds login` opens Chrome (or `--browser NAME`) with its own `ds` profile. Sign in, then close the
   window; `ds` reopens it briefly to read the login token.
 - `ds login --token` asks for the token with a hidden prompt. In your browser,
   on chat.deepseek.com, it is the `userToken` entry in local storage. This works
   without a desktop.
 - `ds login --cookies FILE` loads DeepSeek cookies (`cookies.txt` or JSON) into
-  the Chrome profile and reads the token from the site.
-- `ds logout` removes the token, the Chrome profile and the saved chats, and
+  the browser profiles and reads the token from the site.
+- `ds logout` removes the token, the browser profiles and the saved chats, and
   keeps your `system.md`. It does **not** end the session at DeepSeek; do that
   on the website.
 
@@ -50,8 +50,19 @@ ds agents                        # all your chats; press ? for the keys
 ds doctor                        # which DeepSeek call is broken, if any
 ```
 
-`--browser` sends through a real Chrome window, where you can solve any human
-check. It needs a desktop and a profile signed in with `ds login`. `--debug` logs each call to `debug.log`.
+`--browser [NAME]` uses a real browser window instead of direct requests, where
+you can solve any human check. `NAME` is `chrome` (the default), `chromium`,
+`edge`, `brave`, `vivaldi`, `opera` or `firefox`, as in
+`ds --browser firefox "question"`. In this mode every call to DeepSeek is made
+by the browser itself, with its own identity, cookies and login; `ds` changes
+none of it. Sign that browser in first with `ds login --browser NAME`. It needs
+a desktop.
+
+- Firefox tells websites it is being automated (`navigator.webdriver`), and `ds`
+  does not hide that. Its replies appear all at once instead of streaming.
+- The page's own thinking and search switches apply, not `/think` or `/search`.
+
+`--debug` logs each direct call to `debug.log`.
 
 `system.md` in the config folder holds your own instructions; `/system` edits it.
 

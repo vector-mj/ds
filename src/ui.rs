@@ -58,7 +58,7 @@ struct App {
     auto: bool,
     think: bool,
     search: bool,
-    browser: bool,
+    browser: Option<String>,
     scroll: usize,
     dir: PathBuf,
     status: String,
@@ -75,7 +75,7 @@ struct App {
     quit: bool,
 }
 
-pub fn run(debug: bool, browser: bool) -> Result<(), String> {
+pub fn run(debug: bool, browser: Option<String>) -> Result<(), String> {
     // no terminal, no approvals: so no screen
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("`ds agents` needs a terminal".into());
@@ -109,7 +109,10 @@ pub fn run(debug: bool, browser: bool) -> Result<(), String> {
         quit: false,
     };
     // fetching the web list must not delay the first screen
-    let refresh = std::thread::spawn(|| daemon::call(Request::Refresh));
+    let listing = Request::Refresh {
+        browser: app.browser.clone(),
+    };
+    let refresh = std::thread::spawn(|| daemon::call(listing));
     let mut terminal = start_terminal();
     let result = app.main_loop(&mut terminal, debug, refresh);
     stop_terminal();
@@ -377,7 +380,7 @@ impl App {
             dir: self.dir.clone(),
             think: self.think,
             search: self.search,
-            browser: self.browser,
+            browser: self.browser.clone(),
         };
         match self.request(request) {
             Some(Reply {

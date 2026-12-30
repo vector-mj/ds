@@ -48,9 +48,9 @@ pub fn token() -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-/// The Chrome profile ds signs in with.
-pub fn profile() -> io::Result<PathBuf> {
-    Ok(dir()?.join("chrome"))
+/// The profile `ds` uses with a browser. Only known names reach here.
+pub fn profile(browser: &str) -> io::Result<PathBuf> {
+    Ok(dir()?.join(format!("profile-{browser}")))
 }
 
 /// Removes the login, profile and saved chats; names what would not go.

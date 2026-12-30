@@ -15,7 +15,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use ureq::{Body, http::Response};
 
-pub use browser::{login as browser_login, login_with_cookies as cookie_login};
+pub use browser::{
+    Browser, known as known_browser, login as browser_login, login_with_cookies as cookie_login,
+};
 pub use types::Session;
 
 const USER_AGENT: &str = concat!("ds/", env!("CARGO_PKG_VERSION"));
@@ -109,8 +111,6 @@ pub struct Message<'a> {
     pub prompt: &'a str,
     pub think: bool,
     pub search: bool,
-    /// Send through the Chrome window with this profile, not directly.
-    pub browser: Option<&'a std::path::Path>,
 }
 
 pub struct Client {
@@ -119,6 +119,8 @@ pub struct Client {
     token: String,
     /// `--debug`: where the log goes.
     log: Option<PathBuf>,
+    /// `--browser`: every call is made by this browser, not by ds.
+    window: Option<Browser>,
 }
 
 impl Client {
@@ -137,6 +139,18 @@ impl Client {
             base: endpoints::BASE.into(),
             token,
             log,
+            window: None,
+        }
+    }
+
+    /// The same login, but with every call going through this browser.
+    pub fn via(&self, window: Option<Browser>) -> Self {
+        Client {
+            agent: self.agent.clone(),
+            base: self.base.clone(),
+            token: self.token.clone(),
+            log: self.log.clone(),
+            window,
         }
     }
 
@@ -182,9 +196,9 @@ impl Client {
     /// Sends once. Never retries: that is the user's call. When `on` returns
     /// false the reply is left unread and the connection closed.
     pub fn send_message(&self, m: Message, on: &mut dyn FnMut(Event) -> bool) -> Result<(), Error> {
-        if let Some(profile) = m.browser {
+        if let Some(window) = &self.window {
             // the page picks the parent message and its own thinking and search switches
-            return browser::send(profile, m.chat, m.prompt, on);
+            return browser::send(window, m.chat, m.prompt, on);
         }
         let ep = endpoints::COMPLETION;
         let pow = self.check_pow()?;
@@ -229,44 +243,46 @@ impl Client {
         if let Some(pow) = pow {
             headers.push((endpoints::POW_HEADER, pow));
         }
-        if self.log.is_some() {
+        if self.window.is_none() && self.log.is_some() {
             eprintln!("{ep}: user-agent: {USER_AGENT}");
             for (name, value) in &headers {
                 let secret = *name == "authorization" || *name == endpoints::POW_HEADER;
                 eprintln!("{ep}: {name}: {}", if secret { "(hidden)" } else { value });
             }
         }
-        let sent = match body {
-            None => {
-                let (key, value) = endpoints::LIST_SESSIONS_QUERY;
-                let mut r = self.agent.get(&url).query(key, value);
-                for (name, value) in &headers {
-                    r = r.header(*name, *value);
+        let sent = match (&self.window, body) {
+            (Some(window), body) => self.page_request(window, ep, &url, body),
+            (None, body) => match body {
+                None => {
+                    let (key, value) = endpoints::LIST_SESSIONS_QUERY;
+                    let mut r = self.agent.get(&url).query(key, value);
+                    for (name, value) in &headers {
+                        r = r.header(*name, *value);
+                    }
+                    r.call()
                 }
-                r.call()
-            }
-            Some(body) => {
-                let mut r = self
-                    .agent
-                    .post(&url)
-                    .header("content-type", "application/json");
-                for (name, value) in &headers {
-                    r = r.header(*name, *value);
+                Some(body) => {
+                    let mut r = self
+                        .agent
+                        .post(&url)
+                        .header("content-type", "application/json");
+                    for (name, value) in &headers {
+                        r = r.header(*name, *value);
+                    }
+                    r.send(body.to_string())
                 }
-                r.send(body.to_string())
             }
-        };
-        let mut status = 0;
-        let result = sent
             .map_err(|e| Error::Network {
                 endpoint: ep,
                 message: e.to_string(),
-            })
-            .and_then(|response| {
-                status = response.status().as_u16();
-                check_status(ep, &response)?;
-                read(response)
-            });
+            }),
+        };
+        let mut status = 0;
+        let result = sent.and_then(|response| {
+            status = response.status().as_u16();
+            check_status(ep, &response)?;
+            read(response)
+        });
         if let Some(path) = &self.log {
             let time = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -286,6 +302,46 @@ impl Client {
             }
         }
         result
+    }
+}
+
+impl Client {
+    /// A call made by the browser, as an ordinary response. The page supplies
+    /// its own `authorization`.
+    fn page_request(
+        &self,
+        window: &Browser,
+        ep: &'static str,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<Response<Body>, Error> {
+        let url = match body {
+            Some(_) => url.to_string(),
+            None => {
+                let (key, value) = endpoints::LIST_SESSIONS_QUERY;
+                format!("{url}?{key}={value}")
+            }
+        };
+        let mut headers = vec![endpoints::CLIENT_PLATFORM, endpoints::CLIENT_VERSION];
+        if body.is_some() {
+            headers.push(("content-type", "application/json"));
+        }
+        let text = body.map(Value::to_string);
+        let got = browser::fetch(window, &url, &headers, text.as_deref())?;
+        let mut response = Response::builder().status(got.status);
+        if got.waf {
+            response = response.header(endpoints::HUMAN_CHECK_HEADER, "1");
+        }
+        if let Some(wait) = got.retry_after {
+            response = response.header("retry-after", wait);
+        }
+        let body = Body::builder()
+            .mime_type(got.mime)
+            .data(got.body.into_bytes());
+        response.body(body).map_err(|e| Error::Network {
+            endpoint: ep,
+            message: e.to_string(),
+        })
     }
 }
 
