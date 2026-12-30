@@ -114,6 +114,14 @@ impl Parser {
                 self.text(v.as_str().ok_or_else(|| changed("content"))?, on)
             }
             "response/status" => self.finished = v == "FINISHED",
+            // several changes at once; new fragments can arrive this way
+            "response" => {
+                for op in v.as_array().into_iter().flatten() {
+                    if op["p"] == "fragments" {
+                        self.fragments(&op["v"], on)?;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -147,6 +155,24 @@ pub fn read(reply: impl BufRead, on: &mut On) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fragment_added_in_a_batch_is_read() {
+        let reply = concat!(
+            r#"data: {"p":"response","o":"BATCH","v":[{"p":"fragments","#,
+            r#""v":[{"id":7,"type":"RESPONSE","content":"hi"}]}]}"#,
+            "\n",
+            r#"data: {"p":"response/status","o":"SET","v":"FINISHED"}"#,
+            "\n"
+        );
+        let mut got = Vec::new();
+        read(reply.as_bytes(), &mut |e| {
+            got.push(e);
+            true
+        })
+        .unwrap();
+        assert_eq!(got, [Event::Text("hi".into())]);
+    }
 
     const SSE: &str = include_str!("../../tests/fixtures/completion.sse");
 

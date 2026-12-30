@@ -92,7 +92,7 @@ impl Reader {
         }
         // a command's closing tag counts before its newline arrives
         if matches!(self.state, State::Run { .. })
-            && self.pending.trim() == format!("</ds-run-{}>", self.code)
+            && self.pending.contains(&format!("</ds-run-{}>", self.code))
         {
             let line = std::mem::take(&mut self.pending);
             self.line(&line, &mut found);
@@ -110,7 +110,10 @@ impl Reader {
         let open = match std::mem::replace(&mut self.state, State::Text) {
             State::File { path, .. } => Some(format!("the file block for {path} was cut off")),
             State::Edit { path, .. } => Some(format!("the edit block for {path} was cut off")),
-            State::Run { .. } => Some("the command block was cut off".into()),
+            State::Run { lines } => Some(format!(
+                "the command block was cut off after: {}",
+                lines.join(" ").chars().take(200).collect::<String>()
+            )),
             State::Text | State::Fence(_) => None,
         };
         found.extend(open.map(Item::Broken));
@@ -157,8 +160,12 @@ impl Reader {
                     };
                 } else if let Some(path) = path("read", &format!("\"></ds-read-{c}>")) {
                     found.push(Item::Block(Block::Read { path }));
-                } else if tag == format!("<ds-run-{c}>") {
+                } else if let Some(rest) = tag.strip_prefix(&format!("<ds-run-{c}>")) {
+                    let rest = rest.to_string();
                     self.state = State::Run { lines: Vec::new() };
+                    if !rest.is_empty() {
+                        self.line(&rest, found);
+                    }
                 } else if ["file", "edit", "read", "run"]
                     .iter()
                     .any(|k| tag.starts_with(&format!("<ds-{k}-{c}")))
@@ -177,7 +184,8 @@ impl Reader {
                 }
             }
             State::Run { lines } => {
-                if tag == format!("</ds-run-{c}>") {
+                if let Some((last, _)) = line.split_once(&format!("</ds-run-{c}>")) {
+                    lines.push(last.into());
                     let command = lines.join("\n").trim().to_string();
                     if command.is_empty() {
                         found.push(Item::Broken("an empty command block".into()));
@@ -257,6 +265,21 @@ pub fn fold(text: &str, code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_tag_may_share_its_line() {
+        for reply in [
+            "<ds-run-k3x9>ls -la</ds-run-k3x9>",
+            "<ds-run-k3x9>\nls -la</ds-run-k3x9> done\n",
+            "<ds-run-k3x9>ls -la\n</ds-run-k3x9>",
+        ] {
+            let mut reader = Reader::new("k3x9");
+            let mut found = reader.push(reply);
+            found.extend(reader.finish());
+            let command = "ls -la".into();
+            assert_eq!(found, [Item::Block(Block::Run { command })], "{reply}");
+        }
+    }
 
     fn read(reply: &str, piece: usize) -> Vec<Item> {
         let mut reader = Reader::new("k3x9");
