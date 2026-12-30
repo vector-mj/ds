@@ -19,8 +19,11 @@ Download the program for your system from the releases page, check it against
 | Linux ARM64 | `ds-aarch64-unknown-linux-musl` |
 | Windows x86-64 | `ds-x86_64-pc-windows-msvc.exe` |
 | Windows ARM64 | `ds-aarch64-pc-windows-msvc.exe` |
+| Mac, Apple silicon | `ds-aarch64-apple-darwin` |
+| Mac, Intel | `ds-x86_64-apple-darwin` |
 
-On Linux, `chmod +x` it. **The Windows programs are unsigned**, so Windows
+On Linux and Mac, `chmod +x` it. The Mac programs are not signed: run
+`xattr -d com.apple.quarantine ds` once, or macOS refuses to open it. **The Windows programs are unsigned**, so Windows
 SmartScreen may warn you before the first run.
 
 From source: `cargo build --release`.
@@ -142,7 +145,7 @@ enforces this. Give it another place when it needs one:
 At `Run?`, a named path outside is shown, and `g` gives access and runs. This
 limits files only, not the network or local services, so it guards against
 mistakes, not a determined attack. Your own `!` commands are not limited.
-Windows has no such limit.
+Windows and macOS have no such limit.
 
 ## Undo
 
@@ -173,4 +176,5 @@ stays in the chat's history; start a new chat to drop it.
 - Images and PDFs attach only with `ds -f FILE "question"` in direct mode, not
   in browser mode or `ds agents`.
 - A chat made on the website is loaded the first time it is opened or continued.
-- No macOS builds, and no deleting or renaming chats.
+- On a Mac, as on Windows, commands are not limited to their folder.
+- No deleting or renaming chats.

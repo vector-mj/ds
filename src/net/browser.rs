@@ -108,8 +108,15 @@ impl Browser {
                 .flat_map(|name| std::env::split_paths(&path).map(move |dir| dir.join(name)))
                 .collect()
         };
+        // on a Mac, browsers are apps and not on PATH
+        let apps = cfg!(target_os = "macos")
+            .then(|| MAC_APPS.iter().filter(|a| a.0 == self.name))
+            .into_iter()
+            .flatten()
+            .map(|a| PathBuf::from("/Applications").join(a.1));
         candidates
             .into_iter()
+            .chain(apps)
             .find(|p| p.is_file())
             .ok_or_else(|| failed(format!("{} is not installed", self.name)))
     }
@@ -132,9 +139,19 @@ impl Browser {
     }
 }
 
+const MAC_APPS: [(&str, &str); 7] = [
+    ("chrome", "Google Chrome.app/Contents/MacOS/Google Chrome"),
+    ("chromium", "Chromium.app/Contents/MacOS/Chromium"),
+    ("edge", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+    ("brave", "Brave Browser.app/Contents/MacOS/Brave Browser"),
+    ("vivaldi", "Vivaldi.app/Contents/MacOS/Vivaldi"),
+    ("opera", "Opera.app/Contents/MacOS/Opera"),
+    ("firefox", "Firefox.app/Contents/MacOS/firefox"),
+];
+
 fn need_desktop() -> Result<(), Error> {
     let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    if cfg!(windows) || set("DISPLAY") || set("WAYLAND_DISPLAY") {
+    if cfg!(any(windows, target_os = "macos")) || set("DISPLAY") || set("WAYLAND_DISPLAY") {
         return Ok(());
     }
     Err(failed(

@@ -290,6 +290,8 @@ impl State {
         if with_system {
             let (os, shell) = if cfg!(windows) {
                 ("Windows", "PowerShell")
+            } else if cfg!(target_os = "macos") {
+                ("macOS", "sh")
             } else {
                 ("Linux", "sh")
             };
