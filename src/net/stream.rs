@@ -1,5 +1,3 @@
-//! Parser for the streamed reply: `data:` lines holding a snapshot, then
-//! patches `{p, o, v}`; a line with only `v` continues the previous path.
 
 use std::collections::HashSet;
 use std::io::BufRead;

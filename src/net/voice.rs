@@ -1,6 +1,3 @@
-//! Reading a reply aloud. The calls are in the recording; the messages on the
-//! socket and `format=pcm` come from the website's public script, since a
-//! recording does not keep them.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};

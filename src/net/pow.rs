@@ -1,4 +1,3 @@
-//! Proof of work `DeepSeekHashV1`: SHA3-256 without the first Keccak round.
 
 const RC: [u64; 24] = [
     0x1,

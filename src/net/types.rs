@@ -1,8 +1,3 @@
-//! Response shapes. Unknown fields are ignored; missing ones fail to parse.
-//!
-//! Every response: `{code, msg, data: {biz_code, biz_msg, biz_data}}`.
-//! Only `code: 0` has been recorded; that `data` and `biz_data` can be null
-//! on an error is an assumption.
 
 use serde::{Deserialize, Serialize};
 

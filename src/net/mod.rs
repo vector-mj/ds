@@ -1,7 +1,7 @@
-//! All DeepSeek traffic goes through this module; `Client` is the way in.
 
 mod browser;
 mod endpoints;
+mod hif;
 mod pow;
 mod stream;
 mod types;
@@ -149,6 +149,8 @@ pub struct Client {
     log: Option<PathBuf>,
     /// `--browser`: every call is made by this browser, not by ds.
     window: Option<Browser>,
+    /// The `x-hif-*` tokens, fetched on demand.
+    hif: std::sync::Mutex<hif::Hif>,
 }
 
 impl Client {
@@ -168,6 +170,7 @@ impl Client {
             token,
             log,
             window: None,
+            hif: std::sync::Mutex::new(hif::Hif::default()),
         }
     }
 
@@ -179,6 +182,7 @@ impl Client {
             token: self.token.clone(),
             log: self.log.clone(),
             window,
+            hif: std::sync::Mutex::new(hif::Hif::default()),
         }
     }
 
@@ -376,16 +380,34 @@ impl Client {
         let start = Instant::now();
         let url = format!("{}{ep}", self.base);
         let auth = format!("Bearer {}", self.token);
-        let mut headers = vec![
+        let device_id = hif::device_id();
+        let mut headers: Vec<(&str, &str)> = vec![
             ("authorization", auth.as_str()),
             endpoints::CLIENT_PLATFORM,
             endpoints::CLIENT_VERSION,
+            endpoints::CLIENT_BUNDLE_ID,
+            endpoints::CLIENT_LOCALE,
+            endpoints::CLIENT_TIMEZONE_OFFSET,
+            (endpoints::DEVICE_ID_HEADER, device_id.as_str()),
+            endpoints::DEVICE_MODEL_HEADER,
         ];
         headers.extend_from_slice(extra);
+        // The website sends these as a hint; if a host is down they are omitted.
+        let hif = if self.window.is_none() {
+            self.hif.lock().unwrap().headers(&self.agent)
+        } else {
+            Vec::new()
+        };
+        for (name, value) in &hif {
+            headers.push((name, value.as_str()));
+        }
         if self.window.is_none() && self.log.is_some() {
             eprintln!("{ep}: user-agent: {USER_AGENT}");
             for (name, value) in &headers {
-                let secret = *name == "authorization" || *name == endpoints::POW_HEADER;
+                let secret = *name == "authorization"
+                    || *name == endpoints::POW_HEADER
+                    || *name == endpoints::HIF_LEIM_HEADER
+                    || *name == endpoints::HIF_DLIQ_HEADER;
                 eprintln!("{ep}: {name}: {}", if secret { "(hidden)" } else { value });
             }
         }

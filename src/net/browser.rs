@@ -1,6 +1,3 @@
-//! Real, visible Chrome with its own `ds` profile: DeepSeek's page sends the
-//! message and ds reads the reply. Nothing is hidden or imitated, and the user
-//! solves any human check.
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};

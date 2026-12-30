@@ -1,4 +1,3 @@
-//! Account-wide calls. Sent directly only, never through a browser window.
 
 use serde::Deserialize;
 
