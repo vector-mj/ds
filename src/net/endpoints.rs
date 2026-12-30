@@ -1,37 +1,3 @@
-//! Every path, header and app version, and nothing else.
-//! Source: a browser recording of chat.deepseek.com (2026-12-29).
-//!
-//! POST /chat_session/create       body `{}`
-//! GET  /chat_session/fetch_page   query `lte_cursor.pinned=false`, no body
-//!      (the parameter for the next page is not recorded yet)
-//! POST /chat/create_pow_challenge body `{"target_path":"/api/v0/chat/completion"}`
-//! POST /chat/completion           header `x-ds-pow-response`, body
-//!      chat_session_id, parent_message_id, prompt, ref_file_ids,
-//!      thinking_enabled, search_enabled; answers with text/event-stream.
-//!      The web client also sent model_type, action, preempt, a device
-//!      fingerprint and `x-hif-*` headers. We do not imitate those.
-//!
-//! Headers the web client sent: authorization, x-client-bundle-id,
-//! x-client-platform, x-client-version, x-client-locale,
-//! x-client-timezone-offset, x-device-id, x-device-model, plus cookies.
-//! Which of them the API requires is untested.
-//!
-//! Human check: HTTP 405, text/html, header `x-amzn-waf-action: captcha`
-//! (recorded on /users/login).
-//!
-//! GET  /chat/history_messages    query `chat_session_id`
-//! POST /file/upload_file         multipart field `file`, with a proof of work
-//!      for its own path and headers x-file-size, x-model-type,
-//!      x-thinking-enabled
-//! GET  /file/fetch_files         query `file_ids`; status PENDING, then SUCCESS
-//!
-//! GET  /users/auth_token/list, /users/settings, /download_export_history
-//! POST /users/update_settings        body `{"training_allowed":bool}`
-//! POST /chat_session/delete_all, /users/logout_all_sessions    no body
-//!
-//! Not recorded yet: ending one session only, asking for an export, the next
-//! page of the list.
-
 pub const BASE: &str = "https://chat.deepseek.com/api/v0";
 pub const CREATE_SESSION: &str = "/chat_session/create";
 pub const LIST_SESSIONS: &str = "/chat_session/fetch_page";
@@ -85,3 +51,11 @@ pub const VOICES: &str = "/chat/tts/voices";
 pub const VOICE: &str = "/chat/tts/voice";
 /// Samples a second of `format=pcm`, from the website's public script.
 pub const VOICE_RATE: u32 = 24_000;
+pub const CLIENT_BUNDLE_ID: (&str, &str) = ("x-client-bundle-id", "com.deepseek.chat");
+pub const CLIENT_LOCALE: (&str, &str) = ("x-client-locale", "en_US");
+/// UTC+3:30, in seconds, as the website reports it.
+pub const CLIENT_TIMEZONE_OFFSET: (&str, &str) = ("x-client-timezone-offset", "12600");
+pub const DEVICE_ID_HEADER: &str = "x-device-id";
+pub const DEVICE_MODEL_HEADER: (&str, &str) = ("x-device-model", "deepseek-chat");
+pub const HIF_LEIM_HEADER: &str = "x-hif-leim";
+pub const HIF_DLIQ_HEADER: &str = "x-hif-dliq";
