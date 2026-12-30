@@ -114,7 +114,7 @@ mod tests {
         assert!(run("cat ../other/f", &[inside.clone(), other.clone()]));
         let named = outside("cat ../other/f made /etc/hostname", &inside, &[]);
         assert_eq!(named, [other.join("f").canonicalize().unwrap()]);
-        assert!(outside("cat ../other/f", &inside, &[other.clone()]).is_empty());
+        assert!(outside("cat ../other/f", &inside, std::slice::from_ref(&other)).is_empty());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
