@@ -18,7 +18,7 @@ use net::{Client, Event, Message};
 const USAGE: &str = "usage: ds [-f PATH]... question...   (also reads piped text)
        ds -c question...        continue the latest chat
        ds :CODE question...     continue one, by its code or a word of its title
-       ds ls                    list the chats to continue
+       ds ls (or ds list)       list the chats to continue
        ds agents
        ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
        --debug logs each call. --browser [NAME] uses a real browser window: chrome (default), chromium,
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             sign_in(&browser, |b| net::cookie_login(b, Path::new(file)))
         }
         ["logout"] => logout(),
-        ["ls"] => list(debug),
+        ["ls" | "list"] => list(debug),
         ["doctor"] => doctor(debug, &browser, false),
         ["doctor", "--send"] => doctor(debug, &browser, true),
         ["agents"] => client(debug).and_then(|_| ui::run(debug, browser.clone())),
