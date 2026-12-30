@@ -381,6 +381,7 @@ impl App {
             think: self.think,
             search: self.search,
             browser: self.browser.clone(),
+            plain: false,
         };
         match self.request(request) {
             Some(Reply {

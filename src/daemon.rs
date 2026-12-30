@@ -77,7 +77,11 @@ pub struct Chat {
 pub struct Row {
     pub id: String,
     pub title: String,
+    /// The short name `ds :code` uses.
+    pub code: String,
     pub pinned: bool,
+    /// Can be continued from here.
+    pub ours: bool,
     pub needs_input: bool,
     pub working: Option<Work>,
     pub summary: String,
@@ -100,6 +104,8 @@ pub enum Request {
         think: bool,
         search: bool,
         browser: Option<String>,
+        /// One-shot: no block rules, and nothing in the reply is acted on.
+        plain: bool,
     },
     Stop {
         chat: String,
@@ -174,6 +180,7 @@ struct Job {
     think: bool,
     search: bool,
     with_system: bool,
+    plain: bool,
     browser: Option<String>,
 }
 
@@ -222,19 +229,24 @@ impl State {
         shown: &str,
         think: bool,
         search: bool,
+        plain: bool,
     ) -> Result<Job, String> {
         self.can_send(Some(id))?;
         self.next += 1;
         let run = self.next;
         let system = store::system_prompt();
         let chat = self.chat(id)?;
-        let with_system = !chat.prompted;
+        let with_system = !plain && !chat.prompted;
+        // a one-shot question carries system.md once, without the block rules
+        let intro = plain && chat.messages.is_empty();
         let mut prompt = String::new();
+        if (with_system || intro)
+            && let Some(system) = system
+        {
+            prompt += &system;
+            prompt += "\n\n";
+        }
         if with_system {
-            if let Some(system) = system {
-                prompt += &system;
-                prompt += "\n\n";
-            }
             let (os, shell) = if cfg!(windows) {
                 ("Windows", "PowerShell")
             } else {
@@ -247,7 +259,7 @@ impl State {
             prompt += "\n";
         }
         prompt += body;
-        if !with_system {
+        if !with_system && !plain {
             prompt += &format!(
                 "\n\n[Reminder: ds-{} blocks first, summary of 3 lines at most, one command, last.]",
                 chat.code
@@ -279,6 +291,7 @@ impl State {
             think,
             search,
             with_system,
+            plain,
             browser: None,
         })
     }
@@ -319,7 +332,7 @@ impl State {
                     m.text += &clean(&text);
                 }
                 // blocks are read from the text as sent, so prompts show it all
-                for item in reader.push(&text) {
+                for item in reader.push(if job.plain { "" } else { &text }) {
                     go &= !matches!(item, Item::Block(Block::Run { .. }));
                     add(chat, &mut next, item);
                 }
@@ -411,7 +424,9 @@ impl State {
                 Row {
                     id: c.id.clone(),
                     title: c.title.clone(),
+                    code: c.code.clone(),
                     pinned: c.pinned,
+                    ours: c.ours,
                     needs_input: c.work.is_none() && waiting.is_some(),
                     working: c.work.clone(),
                     summary: clean(&summary).chars().take(200).collect(),
@@ -517,8 +532,9 @@ impl Server {
                 think,
                 search,
                 browser,
+                plain,
             } => self
-                .send(chat, &prompt, &shown, dir, (think, search, browser))
+                .send(chat, &prompt, &shown, dir, (think, search, browser, plain))
                 .map(|id| reply.sent = Some(id)),
             Request::Stop { chat } => self.state.lock().unwrap().stop(&chat),
             Request::Pin { chat } => self
@@ -556,7 +572,7 @@ impl Server {
         prompt: &str,
         shown: &str,
         dir: PathBuf,
-        (think, search, browser): (bool, bool, Option<String>),
+        (think, search, browser, plain): (bool, bool, Option<String>, bool),
     ) -> Result<String, String> {
         let id = match chat {
             Some(id) => id,
@@ -585,7 +601,7 @@ impl Server {
         };
         let job = {
             let mut state = self.state.lock().unwrap();
-            let mut job = state.begin(&id, prompt, shown, think, search)?;
+            let mut job = state.begin(&id, prompt, shown, think, search, plain)?;
             job.browser = browser;
             state.chat(&id)?.dir.get_or_insert(dir);
             job
@@ -815,24 +831,24 @@ mod tests {
     fn limits() {
         let mut s = state();
         for id in ["a", "b", "c"] {
-            s.begin(id, "q", "q", false, false).unwrap();
+            s.begin(id, "q", "q", false, false, false).unwrap();
         }
         assert!(
-            s.begin("d", "q", "q", false, false)
+            s.begin("d", "q", "q", false, false, false)
                 .err()
                 .unwrap()
                 .contains("already working")
         );
         s.stop("b").unwrap();
         assert!(
-            s.begin("a", "q", "q", false, false)
+            s.begin("a", "q", "q", false, false, false)
                 .err()
                 .unwrap()
                 .contains("still working")
         );
         s.chat("d").unwrap().ours = false;
         assert!(
-            s.begin("d", "q", "q", false, false)
+            s.begin("d", "q", "q", false, false, false)
                 .err()
                 .unwrap()
                 .contains("history")
@@ -843,7 +859,7 @@ mod tests {
     fn a_reply_with_a_command() {
         let mut s = state();
         let job = s
-            .begin("a", "list files", "list files", false, false)
+            .begin("a", "list files", "list files", false, false, false)
             .unwrap();
         assert!(job.prompt.contains("<ds-run-k3x9>") && job.prompt.ends_with("list files"));
         let mut reader = Reader::new("k3x9");
@@ -872,19 +888,43 @@ mod tests {
                 .iter()
                 .any(|r| r.needs_input && r.summary.starts_with("Run ls"))
         );
-        let again = s.begin("a", "more", "more", false, false).unwrap();
+        let again = s.begin("a", "more", "more", false, false, false).unwrap();
         assert!(again.prompt.starts_with("more\n\n[Reminder: ds-k3x9"));
         assert_eq!(again.parent, Some(2));
     }
 
     #[test]
+    fn plain_questions_have_no_rules_and_no_actions() {
+        let mut s = state();
+        let job = s.begin("a", "hi", "hi", false, false, true).unwrap();
+        assert!(!job.prompt.contains("ds-run") && job.prompt.ends_with("hi"));
+        let mut reader = Reader::new("k3x9");
+        s.event(&job, &mut reader, Event::Ready { message_id: 2 });
+        assert!(s.event(
+            &job,
+            &mut reader,
+            Event::Text("<ds-run-k3x9>\nls\n</ds-run-k3x9>\n".into())
+        ));
+        s.done(&job, &mut reader, None);
+        assert!(s.chat("a").unwrap().actions.is_empty());
+        let next = s.begin("a", "more", "more", false, false, true).unwrap();
+        assert_eq!((next.prompt.as_str(), next.parent), ("more", Some(2)));
+        s.stop("a").unwrap();
+        let screen = s.begin("a", "do", "do", false, false, false).unwrap();
+        assert!(
+            screen.prompt.contains("<ds-run-k3x9>"),
+            "the screen still sends the rules once"
+        );
+    }
+
+    #[test]
     fn stopped_runs_are_ignored_and_cut_blocks_do_nothing() {
         let mut s = state();
-        let old = s.begin("a", "q", "q", false, false).unwrap();
+        let old = s.begin("a", "q", "q", false, false, false).unwrap();
         s.stop("a").unwrap();
         let mut reader = Reader::new("k3x9");
         assert!(!s.event(&old, &mut reader, Event::Text("late".into())));
-        let job = s.begin("a", "q", "q", false, false).unwrap();
+        let job = s.begin("a", "q", "q", false, false, false).unwrap();
         s.event(&job, &mut reader, Event::Ready { message_id: 4 });
         s.event(
             &job,

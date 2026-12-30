@@ -45,9 +45,24 @@ Files live in `~/.config/ds` (`%APPDATA%\ds` on Windows).
 ```
 ds Hey how are you?              # new chat, streams the answer, exits
 ds -f main.rs "explain this"     # with a file or folder (or @path in the question)
+ds -c and why is that?          # continue your latest chat
+ds :k3x9 show an example        # continue one, by the code shown after it
+ds :rust show an example        # or by a word of its title
+ds ls                           # the chats and their codes
 cat error.log | ds "why?"        # with piped text
 ds agents                        # all your chats; press ? for the keys
 ds doctor                        # which DeepSeek call is broken, if any
+```
+
+One-shot questions are kept by the background process, so they also appear in
+`ds agents`. Only chats started by `ds` on this computer can be continued.
+Ctrl+C stops the printing, not the reply.
+
+`ds` cannot type into your shell. In zsh, this pre-fills the next line after
+each answer:
+
+```sh
+ds() { command ds "$@" && [[ -t 1 && $1 != (agents|login|logout|doctor|ls) ]] && print -z "ds -c " }
 ```
 
 Quotes are optional, but your shell reads the line before `ds` does. Quote

@@ -16,6 +16,9 @@ use crossterm::terminal;
 use net::{Client, Event, Message};
 
 const USAGE: &str = "usage: ds [-f PATH]... question...   (also reads piped text)
+       ds -c question...        continue the latest chat
+       ds :CODE question...     continue one, by its code or a word of its title
+       ds ls                    list the chats to continue
        ds agents
        ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
        --debug logs each call. --browser [NAME] uses a real browser window: chrome (default), chromium,
@@ -40,6 +43,7 @@ fn main() -> ExitCode {
             sign_in(&browser, |b| net::cookie_login(b, Path::new(file)))
         }
         ["logout"] => logout(),
+        ["ls"] => list(debug),
         ["doctor"] => doctor(debug, &browser, false),
         ["doctor", "--send"] => doctor(debug, &browser, true),
         ["agents"] => client(debug).and_then(|_| ui::run(debug, browser.clone())),
@@ -78,13 +82,29 @@ fn window(name: &str) -> Result<net::Browser, String> {
     Ok(net::Browser::new(name, profile))
 }
 
-/// Splits `-f PATH` from the question; `@path` words also attach.
-fn parse<'a>(words: &[&'a str]) -> Result<(Vec<&'a str>, String), String> {
-    let (mut files, mut question) = (Vec::new(), Vec::new());
+/// Which chat a question goes to.
+#[derive(Debug, PartialEq)]
+enum To<'a> {
+    New,
+    Latest,
+    Named(&'a str),
+}
+
+/// The files, the question and the chat it is for.
+type Parsed<'a> = (Vec<&'a str>, String, To<'a>);
+
+/// Splits the flags from the question; `@path` words also attach.
+fn parse<'a>(words: &[&'a str]) -> Result<Parsed<'a>, String> {
+    let (mut files, mut question, mut to) = (Vec::new(), Vec::new(), To::New);
     let mut words = words.iter().copied();
     while let Some(word) = words.next() {
         match word {
             "-f" => files.push(words.next().ok_or(USAGE)?),
+            "-c" => to = To::Latest,
+            // only before the question: ":wq" inside one is just a word
+            w if question.is_empty() && to == To::New && w.len() > 1 && w.starts_with(':') => {
+                to = To::Named(&w[1..]);
+            }
             "--" => question.extend(words.by_ref()),
             w if w.starts_with('-') && w.len() > 1 => return Err(USAGE.into()),
             w => question.push(w),
@@ -96,7 +116,7 @@ fn parse<'a>(words: &[&'a str]) -> Result<(Vec<&'a str>, String), String> {
             _ => {}
         }
     }
-    Ok((files, question.join(" ")))
+    Ok((files, question.join(" "), to))
 }
 
 /// DeepSeek text is data: no control sequences reach the terminal.
@@ -117,7 +137,7 @@ fn client(debug: bool) -> Result<Client, String> {
 
 /// One question, one new chat. Never writes files or runs commands.
 fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), String> {
-    let (files, question) = parse(words)?;
+    let (files, question, to) = parse(words)?;
     let mut parts = Vec::new();
     for file in files {
         let (found, skipped) = context::gather(Path::new(file))?;
@@ -142,12 +162,10 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
     if question.is_empty() {
         return Err(USAGE.into());
     }
-    let client = client(debug)?;
-    let client = client.via(browser.as_deref().map(window).transpose()?);
-    let mut prompt = context::prompt(&parts, &question);
-    if let Some(system) = store::system_prompt() {
-        prompt = format!("{system}\n\n{prompt}");
-    }
+    client(debug)?; // a missing login is said before anything starts
+    daemon::ensure(debug)?;
+    let chat = find_chat(&to)?;
+    let prompt = context::prompt(&parts, &question);
     if prompt.len() > context::LIMIT {
         return Err(format!(
             "too large: one message holds {} characters",
@@ -173,29 +191,139 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
     {
         return Err("Nothing was sent.".into());
     }
-    let chat = client.create_session().map_err(|e| e.to_string())?;
-    let message = Message {
-        chat: &chat,
-        parent: None,
-        prompt: &prompt,
+    let names: String = parts.iter().map(|p| format!(" [{}]", p.name)).collect();
+    let sent = daemon::call(daemon::Request::Send {
+        chat,
+        prompt,
+        shown: format!("{question}{names}"),
+        dir: std::env::current_dir().map_err(|e| e.to_string())?,
         think: false,
         search: false,
-    };
-    let mut out = io::stdout();
-    let mut at_line_start = true;
-    let result = client.send_message(message, &mut |e| {
-        if let Event::Text(t) = e {
-            let t = clean(&t);
-            at_line_start = t.ends_with('\n') || (t.is_empty() && at_line_start);
-            // a closed pipe must not crash; the reply is simply not shown
-            let _ = out.write_all(t.as_bytes()).and_then(|()| out.flush());
-        }
-        true
-    });
-    if !at_line_start {
-        let _ = writeln!(out);
+        browser,
+        plain: true,
+    })
+    .map_err(|e| format!("background process: {e}"))?;
+    match (sent.error, sent.sent) {
+        (None, Some(id)) => follow(id),
+        (error, _) => Err(error.unwrap_or_else(|| "nothing was sent".into())),
     }
-    result.map_err(|e| e.to_string())
+}
+
+/// The chats that can be continued, newest first.
+fn chats() -> Result<Vec<daemon::Row>, String> {
+    let mut rows = daemon::call(daemon::Request::State { open: None })
+        .map_err(|e| e.to_string())?
+        .rows;
+    rows.retain(|r| r.ours);
+    Ok(rows)
+}
+
+fn list(debug: bool) -> Result<(), String> {
+    client(debug)?;
+    daemon::ensure(debug)?;
+    let mut out = io::stdout();
+    for chat in chats()?.iter().take(20) {
+        let _ = writeln!(
+            out,
+            ":{}  {}",
+            chat.code,
+            clean(&chat.title).replace('\n', " ")
+        );
+    }
+    Ok(())
+}
+
+fn find_chat(to: &To) -> Result<Option<String>, String> {
+    if *to == To::New {
+        return Ok(None);
+    }
+    let rows = chats()?;
+    let chats: Vec<_> = rows
+        .iter()
+        .map(|r| (r.id.as_str(), r.code.as_str(), r.title.as_str()))
+        .collect();
+    match_chat(&chats, to).map(Some)
+}
+
+/// `chats` are `(id, code, title)`, newest first.
+fn match_chat(chats: &[(&str, &str, &str)], to: &To) -> Result<String, String> {
+    let none = "ds can only continue chats it started on this computer (see `ds ls`)";
+    let To::Named(name) = to else {
+        return chats
+            .first()
+            .map(|c| c.0.into())
+            .ok_or_else(|| format!("no chat yet: {none}"));
+    };
+    let wanted = name.to_lowercase();
+    if let Some(chat) = chats
+        .iter()
+        .find(|c| c.1 == wanted || c.0 == *name || c.2.to_lowercase() == wanted)
+    {
+        return Ok(chat.0.into());
+    }
+    let part: Vec<_> = chats
+        .iter()
+        .filter(|c| c.2.to_lowercase().contains(&wanted))
+        .collect();
+    match part[..] {
+        [one] => Ok(one.0.into()),
+        [] => Err(format!(
+            "no chat called {name:?}: {none}. To ask about it, start with `--`"
+        )),
+        _ => {
+            let list: Vec<String> = part
+                .iter()
+                .map(|c| format!("  :{}  {}", c.1, clean(c.2)))
+                .collect();
+            Err(format!(
+                "{name:?} matches several chats:\n{}",
+                list.join("\n")
+            ))
+        }
+    }
+}
+
+/// Prints the reply as the background process receives it.
+fn follow(id: String) -> Result<(), String> {
+    let mut out = io::stdout();
+    let (mut printed, mut at_line_start) = (0, true);
+    loop {
+        let request = daemon::Request::State {
+            open: Some(id.clone()),
+        };
+        let state = daemon::call(request).map_err(|e| format!("background process: {e}"))?;
+        let chat = state.open.ok_or("the chat is gone")?;
+        // what came after the last message of ours
+        let from = chat
+            .messages
+            .iter()
+            .rposition(|m| m.who == daemon::Who::You)
+            .map_or(0, |i| i + 1);
+        let answer = &chat.messages[from..];
+        let text = answer
+            .iter()
+            .find(|m| m.who == daemon::Who::Reply)
+            .map_or("", |m| m.text.as_str());
+        if let Some(new) = text.get(printed..).filter(|n| !n.is_empty()) {
+            printed = text.len();
+            at_line_start = new.ends_with('\n');
+            // a closed pipe must not crash; the reply is simply not shown
+            let _ = out.write_all(new.as_bytes()).and_then(|()| out.flush());
+        }
+        if chat.work.is_none() {
+            if !at_line_start {
+                let _ = writeln!(out);
+            }
+            if let Some(note) = answer.iter().find(|m| m.who == daemon::Who::Note) {
+                return Err(clean(&note.text));
+            }
+            if io::stderr().is_terminal() {
+                eprintln!("(continue: ds -c ...   or   ds :{} ...)", chat.code);
+            }
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 /// `[y/N]`, asked on the terminal itself since stdin may be a pipe. No terminal means no.
@@ -329,10 +457,14 @@ mod tests {
 
     #[test]
     fn arguments() {
-        let (files, question) =
+        let (files, question, to) =
             parse(&["-f", "a", "what", "@Cargo.toml", "@nobody", "--", "-x"]).unwrap();
         assert_eq!(files, ["a", "Cargo.toml"]);
         assert_eq!(question, "what @Cargo.toml @nobody -x");
+        assert_eq!(to, To::New);
+        assert_eq!(parse(&["-c", "and", "then?"]).unwrap().2, To::Latest);
+        assert_eq!(parse(&[":k3x9", "hi"]).unwrap().2, To::Named("k3x9"));
+        assert_eq!(parse(&["what", "is", ":wq"]).unwrap().2, To::New);
         assert!(parse(&["--nope"]).is_err());
         assert!(parse(&["-f"]).is_err());
     }
@@ -352,6 +484,22 @@ mod tests {
             Ok((None, "-- --browser".into()))
         );
         assert!(take(&["--browser=lynx"]).is_err());
+    }
+
+    #[test]
+    fn chats_by_code_or_name() {
+        let chats = [
+            ("id2", "b7q1", "Rust errors"),
+            ("id1", "k3x9", "Rust traits"),
+        ];
+        let find = |name| match_chat(&chats, &To::Named(name));
+        assert_eq!(match_chat(&chats, &To::Latest).unwrap(), "id2");
+        assert_eq!(find("k3x9").unwrap(), "id1");
+        assert_eq!(find("rust TRAITS").unwrap(), "id1");
+        assert_eq!(find("error").unwrap(), "id2");
+        assert!(find("rust").unwrap_err().contains("several"));
+        assert!(find("python").is_err());
+        assert!(match_chat(&[], &To::Latest).is_err());
     }
 
     #[test]
