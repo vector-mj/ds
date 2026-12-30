@@ -279,7 +279,7 @@ impl State {
         prompt += body;
         if !with_system && !plain {
             prompt += &format!(
-                "\n\n[Reminder: ds-{} blocks only if this needs files or a command; then blocks first, one command, last.]",
+                "\n\n[Reminder: ds-{} blocks are only for when this needs files or a command; otherwise just answer.]",
                 chat.code
             );
         }
