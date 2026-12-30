@@ -41,10 +41,10 @@ impl Hif {
 
 /// Returns the cached value when it is still fresh, otherwise asks the host.
 fn refresh(agent: &ureq::Agent, url: &str, slot: &mut Option<Token>) -> Option<String> {
-    if let Some(token) = slot {
-        if token.expires > Instant::now() {
-            return Some(token.value.clone());
-        }
+    if let Some(token) = slot
+        && token.expires > Instant::now()
+    {
+        return Some(token.value.clone());
     }
     let (value, ttl) = fetch(agent, url)?;
     *slot = Some(Token {
@@ -81,12 +81,12 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Option<(String, u64)> {
 /// A random UUID v4, kept in `~/.config/ds/device-id` and reused.
 pub fn device_id() -> String {
     let path = crate::store::dir().ok().map(|d| d.join("device-id"));
-    if let Some(path) = &path {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            let id = text.trim();
-            if is_uuid(id) {
-                return id.to_string();
-            }
+    if let Some(path) = &path
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        let id = text.trim();
+        if is_uuid(id) {
+            return id.to_string();
         }
     }
     let id = uuid_v4();
