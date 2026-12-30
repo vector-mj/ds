@@ -78,3 +78,10 @@ pub const UPDATE_SETTINGS: &str = "/users/update_settings";
 pub const EXPORT: &str = "/download_export_history";
 pub const DELETE_ALL: &str = "/chat_session/delete_all";
 pub const LOGOUT_ALL: &str = "/users/logout_all_sessions";
+pub const TICKET: &str = "/auth/ticket";
+/// A websocket. See `voice.rs`.
+pub const TTS: &str = "/chat/tts/";
+pub const VOICES: &str = "/chat/tts/voices";
+pub const VOICE: &str = "/chat/tts/voice";
+/// Samples a second of `format=pcm`, from the website's public script.
+pub const VOICE_RATE: u32 = 24_000;

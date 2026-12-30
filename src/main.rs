@@ -8,10 +8,12 @@ mod net;
 mod sandbox;
 mod store;
 mod ui;
+mod voice;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use crossterm::event::{self, Event as Key, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
@@ -29,6 +31,12 @@ Ask
       -k NAME                        send a skill along (see `ds skills`)
       -t, --think                    DeepThink
       -s, --search                   web search
+
+Voice
+  ds --say question...               ask, then hear the answer
+  ds listen [-c | :CODE] [--say]     ask by speaking
+  ds say [:CODE [FILE.wav]]          read the latest reply aloud, or save it
+  ds voice [NAME]                    list the voices, or pick one
 
 Chats
   ds agents                          the full screen (? for its keys)
@@ -77,6 +85,16 @@ fn main() -> ExitCode {
         ["help" | "-h" | "--help"] => {
             let _ = writeln!(io::stdout(), "{USAGE}"); // a closed pipe is fine
             Ok(())
+        }
+        ["say"] => read_aloud(debug, &browser, None, None),
+        ["say", code] if code.starts_with(':') => read_aloud(debug, &browser, Some(code), None),
+        ["say", code, file] if code.starts_with(':') && file.ends_with(".wav") => {
+            read_aloud(debug, &browser, Some(code), Some(file))
+        }
+        ["voice"] => direct(debug, &browser).and_then(|api| say_voice(&api, None)),
+        ["voice", name] => direct(debug, &browser).and_then(|api| say_voice(&api, Some(name))),
+        ["listen", ref rest @ ..] if rest.iter().all(|w| w.starts_with(['-', ':'])) => {
+            listen(debug, browser, rest)
         }
         ["logout"] => logout(false),
         ["logout", "--all"] => direct(debug, &browser)
@@ -204,6 +222,58 @@ fn client(debug: bool) -> Result<Client, String> {
     Ok(Client::new(token, log))
 }
 
+fn say_voice(api: &Client, name: Option<&str>) -> Result<(), String> {
+    println!("{}", voice::choose(api, name)?);
+    Ok(())
+}
+
+/// The latest reply of a chat, to the speakers or a file.
+fn read_aloud(
+    debug: bool,
+    browser: &Option<String>,
+    code: Option<&str>,
+    file: Option<&str>,
+) -> Result<(), String> {
+    let api = direct(debug, browser)?;
+    daemon::ensure(debug)?;
+    let to = code.map_or(To::Latest, |c| To::Named(&c[1..]));
+    let chat = find_chat(&to)?.ok_or("no such chat")?;
+    match file {
+        Some(file) => voice::save(&api, &chat, Path::new(file)),
+        None => voice::say(&api, &chat, &AtomicBool::new(false)),
+    }
+}
+
+/// A question spoken into the microphone, shown before it is sent.
+fn listen(debug: bool, browser: Option<String>, flags: &[&str]) -> Result<(), String> {
+    client(debug)?; // a missing login is said before anything is recorded
+    let recording = voice::Recording::start()?;
+    let pressed = press_enter("Recording. Press Enter to stop.");
+    if !pressed {
+        recording.cancel();
+        return Err("`ds listen` needs a terminal".into());
+    }
+    let text = recording.text()?;
+    eprintln!("> {text}");
+    if !confirm("Send it?") {
+        return Err("Nothing was sent.".into());
+    }
+    let mut words = flags.to_vec();
+    words.push(&text);
+    ask(debug, browser, &words)
+}
+
+fn press_enter(message: &str) -> bool {
+    let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
+    let Ok(tty) = std::fs::File::open(tty) else {
+        return false;
+    };
+    eprintln!("{message}");
+    io::BufReader::new(tty)
+        .read_line(&mut String::new())
+        .is_ok()
+}
+
 /// For account commands, which are only ever sent directly.
 fn direct(debug: bool, browser: &Option<String>) -> Result<Client, String> {
     match browser {
@@ -214,6 +284,9 @@ fn direct(debug: bool, browser: &Option<String>) -> Result<Client, String> {
 
 /// One question, one new chat. Never writes files or runs commands.
 fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), String> {
+    let aloud = words.contains(&"--say");
+    let words: Vec<&str> = words.iter().copied().filter(|w| *w != "--say").collect();
+    let words = &words[..];
     let (files, question, to, (think, search), skills) = parse(words)?;
     if browser.is_some() && (think || search) {
         eprintln!("--think and --search are ignored with --browser: the page has its own switches");
@@ -301,7 +374,13 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
     })
     .map_err(|e| format!("background process: {e}"))?;
     match (sent.error, sent.sent) {
-        (None, Some(id)) => follow(id),
+        (None, Some(id)) => {
+            follow(id.clone())?;
+            match aloud {
+                true => voice::say(&client(debug)?, &id, &AtomicBool::new(false)),
+                false => Ok(()),
+            }
+        }
         (error, _) => Err(error.unwrap_or_else(|| "nothing was sent".into())),
     }
 }

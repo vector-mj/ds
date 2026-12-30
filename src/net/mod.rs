@@ -600,5 +600,7 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 mod account;
+mod voice;
+pub use endpoints::VOICE_RATE;
 #[cfg(test)]
 mod tests;

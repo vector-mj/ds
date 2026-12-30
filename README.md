@@ -199,3 +199,27 @@ ds logout --all         # every device and browser, after a yes
 ```
 
 These work only without `--browser`, and have not been run against DeepSeek.
+
+## Voice
+
+```sh
+ds --say what is new in Rust   # ask, then hear the answer
+ds listen                      # speak a question; you see the text before it is sent
+ds say :CODE                   # read a chat's latest reply aloud
+ds say :CODE reply.wav         # or save it
+ds voice                       # list the voices; `ds voice echo` picks one
+```
+
+In `ds agents`: Ctrl+R (or `/mic`) records and puts the text in the box, `/say`
+reads the latest reply, `/say on` reads every new one, `/voice` picks a voice.
+
+- **Playback** needs `ffplay`, `mpv` or `aplay`; macOS and Windows also have a
+  built-in player.
+- **Speaking** needs a recorder (`arecord` or `ffmpeg`) and a local
+  speech-to-text program: `pip install openai-whisper`, or set `DS_STT` to a
+  command that takes a WAV file and prints its text, such as
+  `DS_STT="whisper-cli -m /path/model.bin -nt -f"`. DeepSeek has no voice input,
+  so your recording never leaves the machine. `DS_MIC` can name another
+  recorder that writes 16 kHz 16-bit mono to stdout.
+- Voice has not been run against DeepSeek. It works with an `http://` proxy
+  only, and a voice change applies to the whole account.

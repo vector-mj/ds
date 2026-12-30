@@ -3,6 +3,9 @@
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{
@@ -22,6 +25,7 @@ use crate::blocks::{self, Block};
 use crate::daemon::{self, Action, Chat, Reply, Request, Row, Who};
 use crate::net::Client;
 use crate::sandbox;
+use crate::voice;
 use crate::{context, store};
 
 const SPINNER: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
@@ -50,6 +54,7 @@ Write
   text Enter    new chat (in the list)
   @path         attach (Tab completes)
   !command      run it yourself
+  Ctrl+R        speak; again to stop
   Tab           pick a code block:
                 s saves it, r runs it
   a             re-ask a broken block";
@@ -67,6 +72,8 @@ Sending
   /skills           list your skills
   /skill NAME...    send with next message
   /system [resend]  the system prompt
+  /say [on|off|stop] hear the replies
+  /voice [NAME]     list or pick a voice
 
 What commands may do
   /access [PATH]    places outside folder
@@ -93,6 +100,31 @@ enum Ask {
     Read(u64, String),
     Run(Option<u64>, String),
     SendResults,
+}
+
+type Playing = (Arc<AtomicBool>, JoinHandle<Result<(), String>>);
+
+/// Speaking and being spoken to.
+#[derive(Default)]
+struct Sound {
+    /// A reply being read aloud: how to stop it, and its end.
+    playing: Option<Playing>,
+    recording: Option<voice::Recording>,
+    /// A recording being turned into text.
+    writing: Option<JoinHandle<Result<String, String>>>,
+    /// Read each new reply aloud.
+    aloud: bool,
+    /// The chat whose reply is being waited for.
+    waiting: Option<String>,
+}
+
+impl Sound {
+    fn hush(&mut self) {
+        if let Some((stop, thread)) = self.playing.take() {
+            stop.store(true, Ordering::Relaxed);
+            let _ = thread.join();
+        }
+    }
 }
 
 struct App {
@@ -129,6 +161,7 @@ struct App {
     changes: Vec<(PathBuf, Change)>,
     /// The running command started without a question.
     auto_ran: bool,
+    sound: Sound,
     /// Skills waiting for the next message, and the chat they were picked in.
     skills: (Option<String>, Vec<String>),
     tick: usize,
@@ -169,6 +202,7 @@ pub fn run(debug: bool, browser: Option<String>, api: Client) -> Result<(), Stri
         listed: String::new(),
         changes: Vec::new(),
         auto_ran: false,
+        sound: Sound::default(),
         skills: Default::default(),
         tick: 0,
         quit: false,
@@ -181,6 +215,10 @@ pub fn run(debug: bool, browser: Option<String>, api: Client) -> Result<(), Stri
     let mut terminal = start_terminal();
     let result = app.main_loop(&mut terminal, debug, refresh);
     stop_terminal();
+    app.sound.hush();
+    if let Some(recording) = app.sound.recording.take() {
+        recording.cancel();
+    }
     if let Some((_, _, mut command)) = app.running.take() {
         command.kill();
     }
@@ -226,6 +264,7 @@ impl App {
                     daemon::ensure(debug)?;
                 }
                 self.poll_command();
+                self.poll_sound();
                 self.next_question();
             }
             terminal.draw(|f| self.draw(f)).map_err(|e| e.to_string())?;
@@ -441,6 +480,91 @@ impl App {
         }
     }
 
+    fn read_aloud(&mut self, chat: String) {
+        self.sound.hush();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (api, flag) = (self.api.via(None), stop.clone());
+        let thread = std::thread::spawn(move || voice::say(&api, &chat, &flag));
+        self.sound.playing = Some((stop, thread));
+    }
+
+    /// `/mic` and Ctrl+R: starts recording, or stops it and writes it down.
+    fn microphone(&mut self) {
+        if let Some(recording) = self.sound.recording.take() {
+            self.status = "writing it down…".into();
+            self.sound.writing = Some(std::thread::spawn(move || recording.text()));
+            return;
+        }
+        self.sound.hush(); // or it would hear itself
+        match voice::Recording::start() {
+            Ok(recording) => {
+                self.sound.recording = Some(recording);
+                self.status = "recording: Enter or Ctrl+R stops".into();
+            }
+            Err(why) => self.status = why,
+        }
+    }
+
+    fn poll_sound(&mut self) {
+        let sound = &mut self.sound;
+        if sound.playing.as_ref().is_some_and(|p| p.1.is_finished())
+            && let Some((_, thread)) = sound.playing.take()
+            && let Ok(Err(why)) = thread.join()
+        {
+            self.status = why;
+        }
+        if sound.writing.as_ref().is_some_and(|w| w.is_finished())
+            && let Some(thread) = sound.writing.take()
+        {
+            match thread.join() {
+                // into the box, never sent unseen
+                Ok(Ok(text)) => {
+                    self.input += &text;
+                    self.status = "check the text, Enter sends it".into();
+                }
+                Ok(Err(why)) => self.status = why,
+                Err(_) => self.status = "the recording was lost".into(),
+            }
+        }
+        let Some(chat) = self.open.as_ref().filter(|_| self.sound.aloud) else {
+            return;
+        };
+        if chat.work.is_some() {
+            self.sound.waiting = Some(chat.id.clone());
+        } else if self.sound.waiting.as_ref() == Some(&chat.id) {
+            let id = chat.id.clone();
+            self.sound.waiting = None;
+            self.read_aloud(id);
+        }
+    }
+
+    fn voice_command(&mut self, typed: &str) {
+        let mut words = typed.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some("/mic"), _) => self.microphone(),
+            (Some("/voice"), name) => {
+                self.status = voice::choose(&self.api, name)
+                    .unwrap_or_else(|why| why)
+                    .replace('\n', " | ");
+            }
+            (_, Some("on")) => {
+                self.sound.aloud = true;
+                self.status = "new replies are read aloud".into();
+            }
+            (_, Some("off")) => {
+                self.sound.aloud = false;
+                self.sound.waiting = None;
+                self.sound.hush();
+                self.status = "replies are not read aloud".into();
+            }
+            (_, Some("stop")) => self.sound.hush(),
+            _ => match self.view.clone() {
+                Some(chat) => self.read_aloud(chat),
+                None => self.status = "open a chat first".into(),
+            },
+        }
+    }
+
     fn poll_command(&mut self) {
         let Some((_, _, running)) = self.running.as_mut() else {
             return;
@@ -524,6 +648,13 @@ impl App {
             }
             t if t == "/access" || t.starts_with("/access ") => {
                 self.access_command(t["/access".len()..].trim());
+            }
+            t if matches!(
+                t.split_whitespace().next(),
+                Some("/say" | "/voice" | "/mic")
+            ) =>
+            {
+                self.voice_command(t)
             }
             "/undo" => self.undo(),
             "/continue" => match self.view.clone() {
@@ -877,6 +1008,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('o') if ctrl => self.expanded = !self.expanded,
+            KeyCode::Char('r') if ctrl => self.microphone(),
             KeyCode::Char('f') if ctrl => {
                 self.open_chat(None);
                 self.find = Some(String::new());
@@ -952,6 +1084,7 @@ impl App {
                 self.find = None;
                 self.open_chat(id);
             }
+            KeyCode::Enter if self.sound.recording.is_some() => self.microphone(),
             KeyCode::Enter => {
                 if let Some(path) = self.saving.take() {
                     self.save_picked(path);
