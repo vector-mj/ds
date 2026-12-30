@@ -63,6 +63,7 @@ fn hash(input: &[u8]) -> [u8; 32] {
     block[input.len()] ^= 0x06;
     block[135] ^= 0x80;
     let mut a = [0u64; 25];
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     for (lane, bytes) in a.iter_mut().zip(block.chunks_exact(8)) {
         *lane = u64::from_le_bytes(bytes.try_into().unwrap());
     }
