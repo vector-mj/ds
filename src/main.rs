@@ -21,6 +21,7 @@ const USAGE: &str = "usage: ds [-f PATH]... question...   (also reads piped text
        ds ls (or ds list)       list the chats to continue
        ds agents
        ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
+       -k NAME sends a skill along (repeat for more); `ds skills` lists them.
        -t/--think turns DeepThink on, -s/--search turns Search on.
        --debug logs each call. --browser [NAME] uses a real browser window: chrome (default), chromium,
        edge, brave, vivaldi, opera or firefox.";
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         }
         ["logout"] => logout(),
         ["ls" | "list"] => list(debug, browser),
+        ["skills"] => list_skills(),
         ["doctor"] => doctor(debug, &browser, false),
         ["doctor", "--send"] => doctor(debug, &browser, true),
         ["agents"] => client(debug).and_then(|_| ui::run(debug, browser.clone())),
@@ -91,19 +93,21 @@ enum To<'a> {
     Named(&'a str),
 }
 
-/// The files, the question, the chat it is for, and DeepThink and Search.
-type Parsed<'a> = (Vec<&'a str>, String, To<'a>, (bool, bool));
+/// The files, the question, the chat it is for, DeepThink and Search, and skills.
+type Parsed<'a> = (Vec<&'a str>, String, To<'a>, (bool, bool), Vec<String>);
 
 /// Splits the flags from the question; `@path` words also attach.
 fn parse<'a>(words: &[&'a str]) -> Result<Parsed<'a>, String> {
     let (mut files, mut question, mut to) = (Vec::new(), Vec::new(), To::New);
     let mut words = words.iter().copied();
     let (mut think, mut search) = (false, false);
+    let mut skills = Vec::new();
     while let Some(word) = words.next() {
         match word {
             "-f" => files.push(words.next().ok_or(USAGE)?),
             "-c" => to = To::Latest,
             "-t" | "--think" => think = true,
+            "-k" | "--skill" => skills.push(words.next().ok_or(USAGE)?.to_string()),
             "-s" | "--search" => search = true,
             // only before the question: ":wq" inside one is just a word
             w if question.is_empty() && to == To::New && w.len() > 1 && w.starts_with(':') => {
@@ -120,7 +124,7 @@ fn parse<'a>(words: &[&'a str]) -> Result<Parsed<'a>, String> {
             _ => {}
         }
     }
-    Ok((files, question.join(" "), to, (think, search)))
+    Ok((files, question.join(" "), to, (think, search), skills))
 }
 
 /// DeepSeek text is data: no control sequences reach the terminal.
@@ -141,7 +145,7 @@ fn client(debug: bool) -> Result<Client, String> {
 
 /// One question, one new chat. Never writes files or runs commands.
 fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), String> {
-    let (files, question, to, (think, search)) = parse(words)?;
+    let (files, question, to, (think, search), skills) = parse(words)?;
     if browser.is_some() && (think || search) {
         eprintln!("--think and --search are ignored with --browser: the page has its own switches");
     }
@@ -177,7 +181,8 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
     let api = client(debug)?; // a missing login is said before anything starts
     daemon::ensure(debug)?;
     let chat = find_chat(&to)?;
-    let prompt = context::prompt(&parts, &question);
+    let above = store::skill_text(&store::skills_dir().map_err(|e| e.to_string())?, &skills)?;
+    let prompt = above + &context::prompt(&parts, &question);
     if prompt.len() > context::LIMIT {
         return Err(format!(
             "too large: one message holds {} characters",
@@ -223,6 +228,7 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
         browser,
         plain: true,
         files: ids,
+        skills,
     })
     .map_err(|e| format!("background process: {e}"))?;
     match (sent.error, sent.sent) {
@@ -255,6 +261,19 @@ fn list(debug: bool, browser: Option<String>) -> Result<(), String> {
             chat.code,
             clean(&chat.title).replace('\n', " ")
         );
+    }
+    Ok(())
+}
+
+fn list_skills() -> Result<(), String> {
+    let dir = store::skills_dir().map_err(|e| e.to_string())?;
+    let names = store::skills(&dir);
+    if names.is_empty() {
+        eprintln!("no skills yet: add NAME.md files in {}", dir.display());
+    }
+    let mut out = io::stdout();
+    for name in names {
+        let _ = writeln!(out, "{}", clean(&name));
     }
     Ok(())
 }
@@ -496,7 +515,7 @@ mod tests {
 
     #[test]
     fn arguments() {
-        let (files, question, to, _) =
+        let (files, question, to, ..) =
             parse(&["-f", "a", "what", "@Cargo.toml", "@nobody", "--", "-x"]).unwrap();
         assert_eq!(files, ["a", "Cargo.toml"]);
         assert_eq!(question, "what @Cargo.toml @nobody -x");

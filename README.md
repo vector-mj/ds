@@ -63,7 +63,7 @@ Ctrl+C stops the printing, not the reply.
 each answer:
 
 ```sh
-ds() { command ds "$@" && [[ -t 1 && $1 != (agents|login|logout|doctor|ls|list) ]] && print -z "ds -c " }
+ds() { command ds "$@" && [[ -t 1 && $1 != (agents|login|logout|doctor|ls|list|skills) ]] && print -z "ds -c " }
 ```
 
 Quotes are optional, but your shell reads the line before `ds` does. Quote
@@ -102,6 +102,21 @@ outside the folder the chat started in, and anything inside `.git`, are refused.
 In an open chat in `ds agents`, a line starting with `!` runs on your machine, in
 the chat's folder, at once: `!python3 hello.py`. The output appears in the chat,
 and `ds` asks before sending it to DeepSeek. It cannot take keyboard input.
+
+## Skills
+
+Instructions you can add to a chat: one Markdown file per skill in
+`~/.config/ds/skills/` (`%APPDATA%\ds\skills\` on Windows), such as
+`review.md`. Nothing is sent unless you pick it.
+
+```
+ds skills                                  # list them
+ds -k review -k rust -f main.rs check this
+```
+
+In `ds agents`, `/skill review rust` (Tab completes) sends them with your next
+message, and `/skills` lists them, marking those already sent in the chat. A skill
+stays in the chat's history; start a new chat to drop it.
 
 ## Limits
 

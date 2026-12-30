@@ -87,6 +87,44 @@ pub fn system_prompt() -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
+/// One `NAME.md` file per skill, written by the user.
+pub fn skills_dir() -> io::Result<PathBuf> {
+    Ok(dir()?.join("skills"))
+}
+
+/// The names of the skills, sorted.
+pub fn skills(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            name.strip_suffix(".md").map(String::from)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// What goes above a message for the picked skills; nothing for none.
+pub fn skill_text(dir: &Path, names: &[String]) -> Result<String, String> {
+    if names.is_empty() {
+        return Ok(String::new());
+    }
+    let known = skills(dir);
+    let mut out = String::from("Follow these instructions for the rest of this chat.\n");
+    for name in names {
+        // only a listed name is read, so a name cannot reach another folder
+        if !known.contains(name) {
+            return Err(format!("no skill named {name:?}, see `ds skills`"));
+        }
+        let text = fs::read_to_string(dir.join(format!("{name}.md")))
+            .map_err(|e| format!("skill {name}: {e}"))?;
+        out += &format!("<skill name=\"{name}\">\n{}\n</skill>\n", text.trim());
+    }
+    Ok(out + "\n")
+}
+
 /// Accepts the bare token, or the site's `userToken` entry: `{"value": ...}`.
 pub fn clean_token(input: &str) -> Option<String> {
     let input = input.trim();
@@ -100,6 +138,20 @@ pub fn clean_token(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_picked_skills_are_read() {
+        let dir = std::env::temp_dir().join(format!("ds-skills-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("review.md"), "Be strict.\n").unwrap();
+        fs::write(dir.join("rust.md"), "No unwrap.").unwrap();
+        assert_eq!(skills(&dir), ["review", "rust"]);
+        let text = skill_text(&dir, &["rust".into()]).unwrap();
+        assert!(text.contains("No unwrap.") && !text.contains("strict"));
+        assert_eq!(skill_text(&dir, &[]).unwrap(), "");
+        assert!(skill_text(&dir, &["../token".into()]).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn token_forms() {

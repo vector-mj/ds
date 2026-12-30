@@ -57,6 +57,9 @@ pub struct Chat {
     pub updated: f64,
     /// Marks this chat's blocks.
     pub code: String,
+    /// Skills sent in this chat.
+    #[serde(default)]
+    pub skills: Vec<String>,
     /// Where `ds agents` ran when the chat was first used here.
     pub dir: Option<PathBuf>,
     /// The reply the next message follows.
@@ -106,6 +109,9 @@ pub enum Request {
         browser: Option<String>,
         /// One-shot: no block rules, and nothing in the reply is acted on.
         plain: bool,
+        /// Names of the skills written into `prompt`.
+        #[serde(default)]
+        skills: Vec<String>,
         /// Ids of uploaded files.
         #[serde(default)]
         files: Vec<String>,
@@ -559,6 +565,7 @@ impl Server {
                 browser,
                 plain,
                 files,
+                skills,
             } => self
                 .send(
                     chat,
@@ -568,7 +575,15 @@ impl Server {
                     (think, search, browser, plain),
                     files,
                 )
-                .map(|id| reply.sent = Some(id)),
+                .map(|id| {
+                    if let Ok(chat) = self.state.lock().unwrap().chat(&id) {
+                        chat.skills.extend(skills);
+                        chat.skills.sort();
+                        chat.skills.dedup();
+                    }
+                    self.save();
+                    reply.sent = Some(id);
+                }),
             Request::Stop { chat } => self.state.lock().unwrap().stop(&chat),
             Request::Pin { chat } => self
                 .state

@@ -35,7 +35,8 @@ Type in the list and press Enter to start a chat.
 !command runs it in the chat's folder.
 In a chat, Tab on an empty box picks a code block: s saves it, r runs it.
 a asks again for a broken block.
-/system   /system resend   /think   /search";
+/system   /system resend   /think   /search
+/skills lists, /skill NAME... (Tab completes) sends with your next message";
 
 /// A question waiting for `y`.
 enum Ask {
@@ -72,6 +73,8 @@ struct App {
     saving: Option<String>,
     /// The attachments last listed; Enter again sends them.
     listed: String,
+    /// Skills waiting for the next message, and the chat they were picked in.
+    skills: (Option<String>, Vec<String>),
     tick: usize,
     quit: bool,
 }
@@ -106,6 +109,7 @@ pub fn run(debug: bool, browser: Option<String>) -> Result<(), String> {
         picked: None,
         saving: None,
         listed: String::new(),
+        skills: Default::default(),
         tick: 0,
         quit: false,
     };
@@ -350,7 +354,7 @@ impl App {
                 let body = std::mem::take(&mut self.results).join("\n\n");
                 if yes {
                     let shown = format!("(sent {} lines of results)", body.lines().count());
-                    self.send_to(self.view.clone(), body, shown);
+                    self.send_to(self.view.clone(), body, shown, Vec::new());
                 }
             }
         }
@@ -372,9 +376,16 @@ impl App {
         self.resolve(id.unwrap_or(0), note);
     }
 
-    fn send_to(&mut self, chat: Option<String>, prompt: String, shown: String) -> bool {
+    fn send_to(
+        &mut self,
+        chat: Option<String>,
+        prompt: String,
+        shown: String,
+        skills: Vec<String>,
+    ) -> bool {
         let request = Request::Send {
             files: Vec::new(),
+            skills,
             chat,
             prompt,
             shown,
@@ -423,6 +434,9 @@ impl App {
                 self.input.clear();
                 return true;
             }
+            t if t == "/skills" || t == "/skill" || t.starts_with("/skill ") => {
+                self.pick_skills(t.split_whitespace().skip(1).collect());
+            }
             "/system resend" => match self.view.clone() {
                 Some(chat) => {
                     self.request(Request::ResendSystem { chat });
@@ -447,6 +461,40 @@ impl App {
         }
         self.input.clear();
         false
+    }
+
+    /// `/skill a b` picks skills for the next message; without names, lists them.
+    fn pick_skills(&mut self, names: Vec<&str>) {
+        let Ok(dir) = store::skills_dir() else {
+            return;
+        };
+        let known = store::skills(&dir);
+        if names.is_empty() {
+            let sent = self.open.as_ref().map(|c| c.skills.clone());
+            let list: Vec<String> = known
+                .iter()
+                .map(|n| match &sent {
+                    Some(sent) if sent.contains(n) => format!("{n} (sent)"),
+                    _ => n.clone(),
+                })
+                .collect();
+            self.status = match list.is_empty() {
+                true => visible(&format!(
+                    "No skills. Add NAME.md files in {}",
+                    dir.display()
+                )),
+                false => visible(&format!("Skills: {}", list.join(", "))),
+            };
+        } else if let Some(bad) = names.iter().find(|n| !known.iter().any(|k| k == *n)) {
+            self.status = visible(&format!("No skill named {bad}."));
+        } else {
+            let names = names.iter().map(|n| n.to_string()).collect();
+            self.skills = (self.view.clone(), names);
+            self.status = format!(
+                "Goes with your next message: {}",
+                visible(&self.skills.1.join(", "))
+            );
+        }
     }
 
     fn run_typed(&mut self, command: &str) {
@@ -511,7 +559,20 @@ impl App {
             (None, true) => self.selected_id(),
             (None, false) => None,
         };
-        if self.send_to(chat, context::prompt(&parts, &text), typed.into()) {
+        let skills = match self.skills.0 == self.view {
+            true => self.skills.1.clone(),
+            false => Vec::new(),
+        };
+        let above = match store::skills_dir()
+            .map_err(|e| e.to_string())
+            .and_then(|dir| store::skill_text(&dir, &skills))
+        {
+            Ok(above) => above,
+            Err(why) => return self.status = visible(&why),
+        };
+        let prompt = above + &context::prompt(&parts, &text);
+        if self.send_to(chat, prompt, typed.into(), skills) {
+            self.skills = Default::default();
             self.input.clear();
             self.pastes.clear();
             self.listed.clear();
@@ -677,6 +738,7 @@ impl App {
                         self.view.clone(),
                         body.into(),
                         "(asked for the block again)".into(),
+                        Vec::new(),
                     );
                     return;
                 }
@@ -730,6 +792,13 @@ impl App {
             if let Some(done) = complete(&self.root(), path) {
                 self.input.truncate(self.input.len() - path.len());
                 self.input += &done;
+            }
+        } else if self.input.starts_with("/skill ") {
+            if let Ok(dir) = store::skills_dir()
+                && let Some(done) = complete(&dir, word)
+            {
+                self.input.truncate(self.input.len() - word.len());
+                self.input += done.trim_end_matches(".md");
             }
         } else if self.input.is_empty() {
             let count = self.open.as_ref().map_or(0, |c| code_blocks(c).len());
