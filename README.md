@@ -103,6 +103,12 @@ In an open chat in `ds agents`, a line starting with `!` runs on your machine, i
 the chat's folder, at once: `!python3 hello.py`. The output appears in the chat,
 and `ds` asks before sending it to DeepSeek. It cannot take keyboard input.
 
+## Dangerous commands
+
+A command DeepSeek asks to run gets a red `⚠ DANGER` line above `Run?` when its
+words suggest it deletes, overwrites, sends data, needs administrator rights and
+the like. It is a hint, not a filter: read the command even without it.
+
 ## Skills
 
 Instructions you can add to a chat: one Markdown file per skill in

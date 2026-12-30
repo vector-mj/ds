@@ -998,6 +998,15 @@ impl App {
                 all.len()
             )));
         }
+        if let Ask::Run(_, command) = ask {
+            let dangers = actions::dangers(command);
+            if !dangers.is_empty() {
+                out.push(Line::styled(
+                    format!("⚠ DANGER: {}", dangers.join(", ")),
+                    Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         let warn = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
         out.push(Line::styled(question, warn));
         out
