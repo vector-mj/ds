@@ -88,7 +88,7 @@ fn sends_a_message_with_proof_of_work() {
     let seen = seen.join().unwrap();
     assert!(seen[0].starts_with("post /chat/create_pow_challenge "));
     assert!(seen[1].starts_with("post /chat/completion "));
-    assert!(seen[1].contains("user-agent: ds/"));
+    assert!(seen[1].contains("user-agent: mozilla/"));
     assert!(seen[1].contains("authorization: bearer test-token"));
     assert!(seen[1].contains("x-ds-pow-response: "));
     assert!(seen[1].contains(r#""parent_message_id":null"#));

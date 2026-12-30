@@ -1045,7 +1045,7 @@ document.querySelector('textarea').addEventListener('keydown', e => {
             assert!(agents.len() >= 4, "{agents:?}");
             for agent in agents.iter() {
                 assert!(
-                    agent.contains("Mozilla/5.0") && !agent.contains("ds/"),
+                    agent.contains("Mozilla/5.0") && !agent.contains("Mozilla/"),
                     "{name}: {agent}"
                 );
             }
