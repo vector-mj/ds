@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn arguments() {
-        let (files, question, to) =
+        let (files, question, to, _) =
             parse(&["-f", "a", "what", "@Cargo.toml", "@nobody", "--", "-x"]).unwrap();
         assert_eq!(files, ["a", "Cargo.toml"]);
         assert_eq!(question, "what @Cargo.toml @nobody -x");
