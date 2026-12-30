@@ -42,6 +42,13 @@ pub fn token() -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
+/// The user's own instructions, `system.md`.
+pub fn system_prompt() -> Option<String> {
+    let text = fs::read_to_string(dir().ok()?.join("system.md")).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// Accepts the bare token, or the site's `userToken` entry: `{"value": ...}`.
 pub fn clean_token(input: &str) -> Option<String> {
     let input = input.trim();

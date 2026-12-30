@@ -1,7 +1,10 @@
+mod blocks;
+mod context;
 mod net;
 mod store;
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crossterm::event::{self, Event as Key, KeyCode, KeyEventKind, KeyModifiers};
@@ -9,19 +12,21 @@ use crossterm::terminal;
 
 use net::{Client, Event, Message};
 
-const USAGE: &str = "usage: ds login --token | ds doctor [--send]   (--debug logs each call)
-Asking questions and `ds agents` are not built yet.";
+const USAGE: &str = "usage: ds [-f PATH]... \"question\"   (also reads piped text)
+       ds login --token | ds doctor [--send]
+       --debug logs each call. `ds agents` is not built yet.";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let debug = args.iter().any(|a| a == "--debug");
     args.retain(|a| a != "--debug");
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = match args[..] {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match words[..] {
         ["login", "--token"] => login(),
         ["doctor"] => doctor(debug, false),
         ["doctor", "--send"] => doctor(debug, true),
-        _ => Err(USAGE.to_string()),
+        ["login" | "logout" | "doctor" | "agents", ..] => Err(USAGE.to_string()),
+        _ => ask(debug, &words),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -30,6 +35,136 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Splits `-f PATH` from the question; `@path` words also attach.
+fn parse<'a>(words: &[&'a str]) -> Result<(Vec<&'a str>, String), String> {
+    let (mut files, mut question) = (Vec::new(), Vec::new());
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            "-f" => files.push(words.next().ok_or(USAGE)?),
+            "--" => question.extend(words.by_ref()),
+            w if w.starts_with('-') && w.len() > 1 => return Err(USAGE.into()),
+            w => question.push(w),
+        }
+    }
+    for word in question.iter().copied().flat_map(str::split_whitespace) {
+        match word.strip_prefix('@') {
+            Some(path) if Path::new(path).exists() => files.push(path),
+            _ => {}
+        }
+    }
+    Ok((files, question.join(" ")))
+}
+
+/// DeepSeek text is data: no control sequences reach the terminal.
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
+}
+
+fn client(debug: bool) -> Result<Client, String> {
+    let token = store::token().ok_or("login: no saved login, run `ds login --token`")?;
+    let log: Option<PathBuf> = match debug {
+        true => Some(store::dir().map_err(|e| e.to_string())?.join("debug.log")),
+        false => None,
+    };
+    Ok(Client::new(token, log))
+}
+
+/// One question, one new chat. Never writes files or runs commands.
+fn ask(debug: bool, words: &[&str]) -> Result<(), String> {
+    let (files, question) = parse(words)?;
+    let mut parts = Vec::new();
+    for file in files {
+        let (found, skipped) = context::gather(Path::new(file))?;
+        parts.extend(found);
+        for name in skipped {
+            eprintln!("left out, not text: {name}");
+        }
+    }
+    if !io::stdin().is_terminal() {
+        let mut piped = String::new();
+        io::stdin()
+            .take(context::LIMIT as u64 + 1)
+            .read_to_string(&mut piped)
+            .map_err(|e| format!("piped input: {e}"))?;
+        if !piped.is_empty() {
+            parts.push(context::Part {
+                name: "piped input".into(),
+                text: piped,
+            });
+        }
+    }
+    if question.is_empty() {
+        return Err(USAGE.into());
+    }
+    let client = client(debug)?;
+    let mut prompt = context::prompt(&parts, &question);
+    if let Some(system) = store::system_prompt() {
+        prompt = format!("{system}\n\n{prompt}");
+    }
+    if prompt.len() > context::LIMIT {
+        return Err(format!(
+            "too large: one message holds {} characters",
+            context::LIMIT
+        ));
+    }
+    for p in &parts {
+        eprintln!("attached: {} ({} bytes)", p.name, p.text.len());
+    }
+    if !parts.is_empty() {
+        eprintln!("sending {} bytes", prompt.len());
+    }
+    let secrets: Vec<&str> = parts
+        .iter()
+        .filter(|p| context::looks_secret(p))
+        .map(|p| p.name.as_str())
+        .collect();
+    if !secrets.is_empty()
+        && !confirm(&format!(
+            "These may hold secrets: {}. Send?",
+            secrets.join(", ")
+        ))
+    {
+        return Err("Nothing was sent.".into());
+    }
+    let chat = client.create_session().map_err(|e| e.to_string())?;
+    let message = Message {
+        chat: &chat,
+        parent: None,
+        prompt: &prompt,
+        think: false,
+        search: false,
+    };
+    let mut out = io::stdout();
+    let mut at_line_start = true;
+    let result = client.send_message(message, &mut |e| {
+        if let Event::Text(t) = e {
+            let t = clean(&t);
+            at_line_start = t.ends_with('\n') || (t.is_empty() && at_line_start);
+            // a closed pipe must not crash; the reply is simply not shown
+            let _ = out.write_all(t.as_bytes()).and_then(|()| out.flush());
+        }
+    });
+    if !at_line_start {
+        let _ = writeln!(out);
+    }
+    result.map_err(|e| e.to_string())
+}
+
+/// `[y/N]`, asked on the terminal itself since stdin may be a pipe. No terminal means no.
+fn confirm(question: &str) -> bool {
+    let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
+    let Ok(tty) = std::fs::File::open(tty) else {
+        return false;
+    };
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    io::BufReader::new(tty).read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("y")
 }
 
 /// Reads a line without showing it.
@@ -74,13 +209,8 @@ fn login() -> Result<(), String> {
 
 /// Stops at the first broken call.
 fn doctor(debug: bool, send: bool) -> Result<(), String> {
-    let token = store::token().ok_or("login: no saved login, run `ds login --token`")?;
+    let client = client(debug)?;
     println!("login: saved token found");
-    let log = match debug {
-        true => Some(store::dir().map_err(|e| e.to_string())?.join("debug.log")),
-        false => None,
-    };
-    let client = Client::new(token, log);
     let sessions = client.list_sessions().map_err(|e| e.to_string())?;
     println!(
         "session list: ok ({} chats on the first page)",
@@ -117,4 +247,24 @@ fn doctor(debug: bool, send: bool) -> Result<(), String> {
         .collect();
     println!("send message: ok, reply: {shown}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments() {
+        let (files, question) =
+            parse(&["-f", "a", "what", "@Cargo.toml", "@nobody", "--", "-x"]).unwrap();
+        assert_eq!(files, ["a", "Cargo.toml"]);
+        assert_eq!(question, "what @Cargo.toml @nobody -x");
+        assert!(parse(&["--nope"]).is_err());
+        assert!(parse(&["-f"]).is_err());
+    }
+
+    #[test]
+    fn control_sequences_are_removed() {
+        assert_eq!(clean("a\x1b[31m\r\n\tb\x07"), "a[31m\n\tb");
+    }
 }
