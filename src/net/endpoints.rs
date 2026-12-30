@@ -25,7 +25,12 @@
 //!      x-thinking-enabled
 //! GET  /file/fetch_files         query `file_ids`; status PENDING, then SUCCESS
 //!
-//! Not recorded yet: logout, the next page of the list.
+//! GET  /users/auth_token/list, /users/settings, /download_export_history
+//! POST /users/update_settings        body `{"training_allowed":bool}`
+//! POST /chat_session/delete_all, /users/logout_all_sessions    no body
+//!
+//! Not recorded yet: ending one session only, asking for an export, the next
+//! page of the list.
 
 pub const BASE: &str = "https://chat.deepseek.com/api/v0";
 pub const CREATE_SESSION: &str = "/chat_session/create";
@@ -67,3 +72,9 @@ pub const CONTINUE: &str = "/chat/continue";
 pub const RENAME: &str = "/chat_session/update_title";
 pub const DELETE: &str = "/chat_session/delete";
 pub const PIN: &str = "/chat_session/batch_update_pinned";
+pub const DEVICES: &str = "/users/auth_token/list";
+pub const SETTINGS: &str = "/users/settings";
+pub const UPDATE_SETTINGS: &str = "/users/update_settings";
+pub const EXPORT: &str = "/download_export_history";
+pub const DELETE_ALL: &str = "/chat_session/delete_all";
+pub const LOGOUT_ALL: &str = "/users/logout_all_sessions";

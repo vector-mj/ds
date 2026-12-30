@@ -133,6 +133,8 @@ pub struct Past {
 
 /// What a request carries.
 enum Payload<'a> {
+    /// A plain read.
+    Get,
     Query((&'a str, &'a str)),
     Json(&'a Value),
     /// Content type and bytes.
@@ -400,6 +402,13 @@ impl Client {
         };
         let sent = match (&self.window, payload) {
             (Some(window), payload) => self.page_request(window, ep, &url, payload),
+            (None, Payload::Get) => {
+                let mut r = self.agent.get(&url);
+                for (name, value) in &headers {
+                    r = r.header(*name, *value);
+                }
+                r.call().map_err(network)
+            }
             (None, Payload::Query((key, value))) => {
                 let mut r = self.agent.get(&url).query(key, value);
                 for (name, value) in &headers {
@@ -473,6 +482,7 @@ impl Client {
         payload: Payload<'_>,
     ) -> Result<Response<Body>, Error> {
         let (url, body) = match payload {
+            Payload::Get => (url.to_string(), None),
             Payload::Query((key, value)) => (format!("{url}?{key}={value}"), None),
             Payload::Json(body) => (url.to_string(), Some(body)),
             // `upload` refuses browser mode before this
@@ -589,5 +599,6 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+mod account;
 #[cfg(test)]
 mod tests;

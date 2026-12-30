@@ -187,3 +187,15 @@ stays in the chat's history; start a new chat to drop it.
 - Images and PDFs attach only in direct mode, not in browser mode.
 - A chat made on the website is loaded the first time it is opened or continued.
 - On a Mac, as on Windows, commands are not limited to their folder.
+
+## Account
+
+```sh
+ds devices              # where the account is signed in
+ds training off         # or on; without a word, shows the setting
+ds export chats.zip     # saves the last export asked for on the website
+ds delete --all         # every chat, after a yes
+ds logout --all         # every device and browser, after a yes
+```
+
+These work only without `--browser`, and have not been run against DeepSeek.

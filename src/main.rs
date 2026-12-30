@@ -1,3 +1,4 @@
+mod account;
 mod actions;
 mod allow;
 mod blocks;
@@ -24,6 +25,8 @@ const USAGE: &str = "usage: ds [-f PATH]... question...   (also reads piped text
        ds agents
        ds stop|continue|pin|delete :CODE     (pin again to unpin)
        ds rename :CODE new title
+       ds devices | ds training [on|off] | ds export [FILE.zip]
+       ds delete --all | ds logout --all     every chat | every device
        ds access [add PATH | remove N]       places outside this folder for commands
        ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
        ds allow [add COMMAND | remove N]     commands auto mode runs without asking
@@ -50,7 +53,22 @@ fn main() -> ExitCode {
         ["login", "--cookies", file] => {
             sign_in(&browser, |b| net::cookie_login(b, Path::new(file)))
         }
-        ["logout"] => logout(),
+        ["logout"] => logout(false),
+        ["logout", "--all"] => direct(debug, &browser)
+            .and_then(|api| account::logout_all(&api))
+            .and_then(|()| logout(true)),
+        ["delete", "--all"] => direct(debug, &browser).and_then(|api| account::delete_all(&api)),
+        ["devices"] => direct(debug, &browser).and_then(|api| account::devices(&api)),
+        ["training"] => direct(debug, &browser).and_then(|api| account::training(&api, None)),
+        ["training", set @ ("on" | "off")] => {
+            direct(debug, &browser).and_then(|api| account::training(&api, Some(set == "on")))
+        }
+        ["export"] => {
+            direct(debug, &browser).and_then(|api| account::export(&api, "deepseek_data.zip"))
+        }
+        ["export", path] if path.ends_with(".zip") => {
+            direct(debug, &browser).and_then(|api| account::export(&api, path))
+        }
         ["ls" | "list"] => list(debug, browser),
         ["skills"] => list_skills(),
         ["allow"] => allowed(None),
@@ -159,6 +177,14 @@ fn client(debug: bool) -> Result<Client, String> {
         false => None,
     };
     Ok(Client::new(token, log))
+}
+
+/// For account commands, which are only ever sent directly.
+fn direct(debug: bool, browser: &Option<String>) -> Result<Client, String> {
+    match browser {
+        Some(_) => Err("this command does not work with --browser".into()),
+        None => client(debug),
+    }
 }
 
 /// One question, one new chat. Never writes files or runs commands.
@@ -570,11 +596,14 @@ fn sign_in(
 }
 
 /// Stops the background process and removes what is kept here.
-fn logout() -> Result<(), String> {
-    // DeepSeek's own logout call is not in the recording, so it is not made
+/// `ended`: DeepSeek has already cancelled the token.
+fn logout(ended: bool) -> Result<(), String> {
     let _ = daemon::call(daemon::Request::Quit); // none running is fine
     let failed = store::forget();
-    println!("DeepSeek was not told: end the session on the website to cancel the token.");
+    if !ended {
+        // the recording only has signing out everywhere, not one session
+        println!("DeepSeek was not told: `ds logout --all` or the website cancels the token.");
+    }
     if failed.is_empty() {
         println!(
             "Removed the saved login, the browser profiles and the saved chats. system.md is kept."
