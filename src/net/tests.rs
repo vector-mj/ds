@@ -74,6 +74,7 @@ fn sends_a_message_with_proof_of_work() {
         prompt: "hi",
         think: true,
         search: false,
+        files: &[],
     };
     client
         .send_message(message, &mut |e| {

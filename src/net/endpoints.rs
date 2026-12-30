@@ -19,7 +19,13 @@
 //! Human check: HTTP 405, text/html, header `x-amzn-waf-action: captcha`
 //! (recorded on /users/login).
 //!
-//! Not recorded yet: history, stop, upload, logout.
+//! GET  /chat/history_messages    query `chat_session_id`
+//! POST /file/upload_file         multipart field `file`, with a proof of work
+//!      for its own path and headers x-file-size, x-model-type,
+//!      x-thinking-enabled
+//! GET  /file/fetch_files         query `file_ids`; status PENDING, then SUCCESS
+//!
+//! Not recorded yet: stop, logout, the next page of the list.
 
 pub const BASE: &str = "https://chat.deepseek.com/api/v0";
 pub const CREATE_SESSION: &str = "/chat_session/create";
@@ -33,6 +39,15 @@ pub const POW_TARGET: &str = "/api/v0/chat/completion";
 pub const POW_HEADER: &str = "x-ds-pow-response";
 pub const POW_ALGORITHM: &str = "DeepSeekHashV1";
 pub const HUMAN_CHECK_HEADER: &str = "x-amzn-waf-action";
+pub const HISTORY: &str = "/chat/history_messages";
+pub const HISTORY_QUERY: &str = "chat_session_id";
+pub const UPLOAD: &str = "/file/upload_file";
+pub const UPLOAD_TARGET: &str = "/api/v0/file/upload_file";
+pub const FETCH_FILES: &str = "/file/fetch_files";
+pub const FETCH_FILES_QUERY: &str = "file_ids";
+pub const FILE_SIZE_HEADER: &str = "x-file-size";
+pub const MODEL_TYPE: (&str, &str) = ("x-model-type", "default");
+pub const UPLOAD_THINKING: (&str, &str) = ("x-thinking-enabled", "0");
 /// Body `code` for a bad or expired login token.
 pub const INVALID_TOKEN: i64 = 40003;
 

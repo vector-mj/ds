@@ -20,7 +20,7 @@ pub fn gather(path: &Path) -> Result<(Vec<Part>, Vec<String>), String> {
         return match read(path, &name, LIMIT)? {
             Some(text) => Ok((vec![Part { name, text }], Vec::new())),
             None => Err(format!(
-                "{name}: not a text file; uploading PDFs and images is not built"
+                "{name}: not a text file; images and PDFs go with `ds -f` only"
             )),
         };
     }
@@ -44,6 +44,18 @@ pub fn gather(path: &Path) -> Result<(Vec<Part>, Vec<String>), String> {
         }
     }
     Ok((parts, skipped))
+}
+
+/// The content type of a file that is uploaded instead of pasted in.
+pub fn upload_type(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
 }
 
 /// `None` if it is not text. Too large is an error: nothing is ever cut.

@@ -86,9 +86,67 @@ pub struct Completion<'a> {
     pub chat_session_id: &'a str,
     pub parent_message_id: Option<i64>,
     pub prompt: &'a str,
-    pub ref_file_ids: [&'a str; 0],
+    pub ref_file_ids: &'a [String],
     pub thinking_enabled: bool,
     pub search_enabled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct History {
+    chat_session: Current,
+    chat_messages: Vec<Past>,
+}
+
+#[derive(Deserialize)]
+struct Current {
+    current_message_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct Past {
+    role: String,
+    fragments: Vec<Fragment>,
+}
+
+#[derive(Deserialize)]
+struct Fragment {
+    r#type: String,
+    content: Option<String>,
+}
+
+impl From<History> for super::History {
+    fn from(h: History) -> Self {
+        let messages = h.chat_messages.into_iter().map(|m| {
+            let of = |kind: &str| -> String {
+                m.fragments
+                    .iter()
+                    .filter(|f| f.r#type == kind)
+                    .filter_map(|f| f.content.as_deref())
+                    .collect()
+            };
+            let user = m.role == "USER";
+            super::Past {
+                user,
+                text: of(if user { "REQUEST" } else { "RESPONSE" }),
+                think: of("THINK"),
+            }
+        });
+        super::History {
+            parent: h.chat_session.current_message_id,
+            messages: messages.collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct File {
+    pub id: String,
+    pub status: String,
+}
+
+#[derive(Deserialize)]
+pub struct Files {
+    pub files: Vec<File>,
 }
 
 #[cfg(test)]
@@ -122,6 +180,25 @@ mod tests {
         assert_eq!(p.chat_sessions.len(), 2);
         assert!(p.chat_sessions[0].pinned);
         assert!(!p.has_more);
+    }
+
+    #[test]
+    fn history_gives_the_parent_and_the_texts() {
+        let h: History = serde_json::from_str(
+            r#"{"chat_session":{"current_message_id":2},"chat_messages":[
+            {"role":"USER","fragments":[{"type":"REQUEST","content":"hi"}]},
+            {"role":"ASSISTANT","fragments":[{"type":"THINK","content":"hm"},
+            {"type":"RESPONSE","content":"hello"}]}]}"#,
+        )
+        .unwrap();
+        let h = crate::net::History::from(h);
+        assert_eq!(h.parent, Some(2));
+        assert_eq!(
+            (h.messages[0].user, h.messages[0].text.as_str()),
+            (true, "hi")
+        );
+        assert_eq!(h.messages[1].text, "hello");
+        assert_eq!(h.messages[1].think, "hm");
     }
 
     #[test]

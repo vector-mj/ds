@@ -374,6 +374,7 @@ impl App {
 
     fn send_to(&mut self, chat: Option<String>, prompt: String, shown: String) -> bool {
         let request = Request::Send {
+            files: Vec::new(),
             chat,
             prompt,
             shown,
@@ -971,9 +972,7 @@ impl App {
         let Some(chat) = &self.open else { return out };
         let dim = Style::new().add_modifier(Modifier::DIM);
         if !chat.ours {
-            out.push(Line::raw(
-                "The history of this chat cannot be loaded yet: the call is not recorded.",
-            ));
+            out.push(Line::raw("The history of this chat is not loaded."));
         }
         let folded = |text: &str| -> String {
             let n = text.lines().count();

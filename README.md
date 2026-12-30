@@ -98,9 +98,9 @@ outside the folder the chat started in, and anything inside `.git`, are refused.
 
 ## Limits
 
-- Chats started on the website are listed, but their history cannot be loaded or
-  continued yet.
 - Only the first page of the chat list is fetched.
 - Stopping a reply stops reading it; DeepSeek may still finish it.
-- PDFs and images cannot be attached.
+- Images and PDFs attach only with `ds -f FILE "question"` in direct mode, not
+  in browser mode or `ds agents`.
+- A chat made on the website is loaded the first time it is opened or continued.
 - No macOS builds, and no deleting or renaming chats.

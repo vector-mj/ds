@@ -11,7 +11,7 @@ use interprocess::local_socket::{ListenerOptions, Name, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 
 use crate::blocks::{Block, Item, Reader};
-use crate::net::{Client, Event, Message, Session};
+use crate::net::{Client, Event, History, Message, Session};
 use crate::{context, store};
 
 /// Chats working at once.
@@ -63,7 +63,7 @@ pub struct Chat {
     parent: Option<i64>,
     /// The system prompt has reached DeepSeek.
     prompted: bool,
-    /// Started by ds, so it can be continued without the history call.
+    /// What is here is current: started by ds, or its history has been loaded.
     pub ours: bool,
     pub messages: Vec<Msg>,
     pub actions: Vec<Action>,
@@ -106,6 +106,9 @@ pub enum Request {
         browser: Option<String>,
         /// One-shot: no block rules, and nothing in the reply is acted on.
         plain: bool,
+        /// Ids of uploaded files.
+        #[serde(default)]
+        files: Vec<String>,
     },
     Stop {
         chat: String,
@@ -182,12 +185,29 @@ struct Job {
     with_system: bool,
     plain: bool,
     browser: Option<String>,
+    files: Vec<String>,
 }
 
 #[derive(Default)]
 struct State {
     chats: Vec<Chat>,
     next: u64,
+}
+
+impl Chat {
+    fn fill(&mut self, history: History) {
+        self.parent = history.parent;
+        self.ours = true;
+        self.messages = history
+            .messages
+            .into_iter()
+            .map(|m| Msg {
+                who: if m.user { Who::You } else { Who::Reply },
+                text: clean(&m.text),
+                think: clean(&m.think),
+            })
+            .collect();
+    }
 }
 
 impl State {
@@ -214,9 +234,7 @@ impl State {
             return Err("this chat is still working, one message at a time".into());
         }
         if !chat.ours {
-            return Err(
-                "ds cannot continue this chat yet: the history call is not recorded".into(),
-            );
+            return Err("the history of this chat is not loaded".into());
         }
         Ok(())
     }
@@ -261,7 +279,7 @@ impl State {
         prompt += body;
         if !with_system && !plain {
             prompt += &format!(
-                "\n\n[Reminder: ds-{} blocks first, summary of 3 lines at most, one command, last.]",
+                "\n\n[Reminder: ds-{} blocks only if this needs files or a command; then blocks first, one command, last.]",
                 chat.code
             );
         }
@@ -293,6 +311,7 @@ impl State {
             with_system,
             plain,
             browser: None,
+            files: Vec::new(),
         })
     }
 
@@ -501,6 +520,8 @@ struct Server {
     client: Client,
     file: PathBuf,
     used: Mutex<Instant>,
+    /// Chats whose history was already asked for.
+    tried: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Server {
@@ -515,6 +536,10 @@ impl Server {
             _ => None,
         };
         let result: Result<(), String> = match request {
+            // once per chat: polling must not repeat a failed call
+            Request::State { open: Some(id) } if self.tried.lock().unwrap().insert(id.clone()) => {
+                self.load(&id, None)
+            }
             Request::State { .. } => Ok(()),
             Request::Refresh { browser } => self
                 .client
@@ -533,8 +558,16 @@ impl Server {
                 search,
                 browser,
                 plain,
+                files,
             } => self
-                .send(chat, &prompt, &shown, dir, (think, search, browser, plain))
+                .send(
+                    chat,
+                    &prompt,
+                    &shown,
+                    dir,
+                    (think, search, browser, plain),
+                    files,
+                )
                 .map(|id| reply.sent = Some(id)),
             Request::Stop { chat } => self.state.lock().unwrap().stop(&chat),
             Request::Pin { chat } => self
@@ -566,6 +599,21 @@ impl Server {
         reply
     }
 
+    /// Fetches the history of a chat made elsewhere, so it can be continued.
+    fn load(&self, id: &str, browser: Option<&str>) -> Result<(), String> {
+        if self.state.lock().unwrap().chat(id)?.ours {
+            return Ok(());
+        }
+        let history = self
+            .client
+            .via(window(browser))
+            .history(id)
+            .map_err(|e| e.to_string())?;
+        self.state.lock().unwrap().chat(id)?.fill(history);
+        self.save();
+        Ok(())
+    }
+
     fn send(
         self: &Arc<Self>,
         chat: Option<String>,
@@ -573,9 +621,13 @@ impl Server {
         shown: &str,
         dir: PathBuf,
         (think, search, browser, plain): (bool, bool, Option<String>, bool),
+        files: Vec<String>,
     ) -> Result<String, String> {
         let id = match chat {
-            Some(id) => id,
+            Some(id) => {
+                self.load(&id, browser.as_deref())?;
+                id
+            }
             None => {
                 self.state.lock().unwrap().can_send(None)?;
                 let id = self
@@ -603,6 +655,7 @@ impl Server {
             let mut state = self.state.lock().unwrap();
             let mut job = state.begin(&id, prompt, shown, think, search, plain)?;
             job.browser = browser;
+            job.files = files;
             state.chat(&id)?.dir.get_or_insert(dir);
             job
         };
@@ -627,6 +680,7 @@ impl Server {
             prompt: &job.prompt,
             think: job.think,
             search: job.search,
+            files: &job.files,
         };
         let client = self.client.via(window(job.browser.as_deref()));
         let result = client.send_message(message, &mut |event| {
@@ -756,6 +810,7 @@ pub fn serve(client: Client) -> io::Result<()> {
     )?;
     let file = store::dir()?.join("chats.json");
     let server = Arc::new(Server {
+        tried: Mutex::default(),
         state: Mutex::new(State::load(&file)),
         client,
         file,

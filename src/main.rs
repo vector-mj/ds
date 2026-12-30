@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             sign_in(&browser, |b| net::cookie_login(b, Path::new(file)))
         }
         ["logout"] => logout(),
-        ["ls" | "list"] => list(debug),
+        ["ls" | "list"] => list(debug, browser),
         ["doctor"] => doctor(debug, &browser, false),
         ["doctor", "--send"] => doctor(debug, &browser, true),
         ["agents"] => client(debug).and_then(|_| ui::run(debug, browser.clone())),
@@ -139,7 +139,12 @@ fn client(debug: bool) -> Result<Client, String> {
 fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), String> {
     let (files, question, to) = parse(words)?;
     let mut parts = Vec::new();
+    let mut uploads = Vec::new();
     for file in files {
+        if let Some(mime) = context::upload_type(Path::new(file)) {
+            uploads.push((Path::new(file), mime));
+            continue;
+        }
         let (found, skipped) = context::gather(Path::new(file))?;
         parts.extend(found);
         for name in skipped {
@@ -162,7 +167,7 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
     if question.is_empty() {
         return Err(USAGE.into());
     }
-    client(debug)?; // a missing login is said before anything starts
+    let api = client(debug)?; // a missing login is said before anything starts
     daemon::ensure(debug)?;
     let chat = find_chat(&to)?;
     let prompt = context::prompt(&parts, &question);
@@ -191,7 +196,16 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
     {
         return Err("Nothing was sent.".into());
     }
-    let names: String = parts.iter().map(|p| format!(" [{}]", p.name)).collect();
+    let mut names: String = parts.iter().map(|p| format!(" [{}]", p.name)).collect();
+    let api = api.via(browser.as_deref().map(window).transpose()?);
+    let mut ids = Vec::new();
+    for (path, mime) in uploads {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+        eprintln!("uploading: {name} ({} bytes)", bytes.len());
+        ids.push(api.upload(&name, mime, &bytes).map_err(|e| e.to_string())?);
+        names += &format!(" [{name}]");
+    }
     let sent = daemon::call(daemon::Request::Send {
         chat,
         prompt,
@@ -201,6 +215,7 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
         search: false,
         browser,
         plain: true,
+        files: ids,
     })
     .map_err(|e| format!("background process: {e}"))?;
     match (sent.error, sent.sent) {
@@ -211,16 +226,20 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
 
 /// The chats that can be continued, newest first.
 fn chats() -> Result<Vec<daemon::Row>, String> {
-    let mut rows = daemon::call(daemon::Request::State { open: None })
+    let rows = daemon::call(daemon::Request::State { open: None })
         .map_err(|e| e.to_string())?
         .rows;
-    rows.retain(|r| r.ours);
     Ok(rows)
 }
 
-fn list(debug: bool) -> Result<(), String> {
+fn list(debug: bool, browser: Option<String>) -> Result<(), String> {
     client(debug)?;
     daemon::ensure(debug)?;
+    // chats made on the website too; without a connection, what is known
+    let got = daemon::call(daemon::Request::Refresh { browser }).map_err(|e| e.to_string())?;
+    if let Some(error) = got.error {
+        eprintln!("list not refreshed: {error}");
+    }
     let mut out = io::stdout();
     for chat in chats()?.iter().take(20) {
         let _ = writeln!(
@@ -433,6 +452,7 @@ fn doctor(debug: bool, browser: &Option<String>, send: bool) -> Result<(), Strin
         prompt: "Reply with the single word: ok",
         think: false,
         search: false,
+        files: &[],
     };
     client
         .send_message(message, &mut |e| {

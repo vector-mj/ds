@@ -111,6 +111,28 @@ pub struct Message<'a> {
     pub prompt: &'a str,
     pub think: bool,
     pub search: bool,
+    /// Ids from `upload`.
+    pub files: &'a [String],
+}
+
+pub struct History {
+    /// The reply the next message follows.
+    pub parent: Option<i64>,
+    pub messages: Vec<Past>,
+}
+
+pub struct Past {
+    pub user: bool,
+    pub text: String,
+    pub think: String,
+}
+
+/// What a request carries.
+enum Payload<'a> {
+    Query((&'a str, &'a str)),
+    Json(&'a Value),
+    /// Content type and bytes.
+    Bytes(&'a str, &'a [u8]),
 }
 
 pub struct Client {
@@ -157,21 +179,80 @@ impl Client {
     /// The first page only: how to ask for the next is not recorded yet.
     pub fn list_sessions(&self) -> Result<Vec<Session>, Error> {
         let ep = endpoints::LIST_SESSIONS;
-        let page: types::SessionPage = self.request(ep, None, None, |r| unwrap(ep, r))?;
+        let query = Payload::Query(endpoints::LIST_SESSIONS_QUERY);
+        let page: types::SessionPage = self.request(ep, query, &[], |r| unwrap(ep, r))?;
         Ok(page.chat_sessions)
     }
 
     pub fn create_session(&self) -> Result<String, Error> {
         let ep = endpoints::CREATE_SESSION;
-        let made: types::Created = self.request(ep, Some(&json!({})), None, |r| unwrap(ep, r))?;
+        let body = json!({});
+        let made: types::Created =
+            self.request(ep, Payload::Json(&body), &[], |r| unwrap(ep, r))?;
         Ok(made.chat_session.id)
     }
 
     /// Fetches and solves a challenge: the value of the proof-of-work header.
     pub fn check_pow(&self) -> Result<String, Error> {
+        self.solve_pow(endpoints::POW_TARGET)
+    }
+
+    pub fn history(&self, chat: &str) -> Result<History, Error> {
+        let ep = endpoints::HISTORY;
+        let query = Payload::Query((endpoints::HISTORY_QUERY, chat));
+        let got: types::History = self.request(ep, query, &[], |r| unwrap(ep, r))?;
+        Ok(got.into())
+    }
+
+    /// Uploads a file and waits until DeepSeek has read it. Returns its id.
+    pub fn upload(&self, name: &str, mime: &str, bytes: &[u8]) -> Result<String, Error> {
+        let ep = endpoints::UPLOAD;
+        if self.window.is_some() {
+            return Err(Error::Api {
+                endpoint: ep,
+                code: 0,
+                message: "files cannot be uploaded in browser mode".into(),
+            });
+        }
+        let pow = self.solve_pow(endpoints::UPLOAD_TARGET)?;
+        let size = bytes.len().to_string();
+        let (kind, body) = multipart(name, mime, bytes);
+        let headers = [
+            (endpoints::POW_HEADER, pow.as_str()),
+            (endpoints::FILE_SIZE_HEADER, size.as_str()),
+            endpoints::MODEL_TYPE,
+            endpoints::UPLOAD_THINKING,
+        ];
+        let mut file: types::File =
+            self.request(ep, Payload::Bytes(&kind, &body), &headers, |r| {
+                unwrap(ep, r)
+            })?;
+        let ep = endpoints::FETCH_FILES;
+        for _ in 0..60 {
+            match file.status.as_str() {
+                "SUCCESS" => return Ok(file.id),
+                "PENDING" | "PARSING" => std::thread::sleep(Duration::from_secs(1)),
+                _ => break,
+            }
+            let query = Payload::Query((endpoints::FETCH_FILES_QUERY, &file.id));
+            let got: types::Files = self.request(ep, query, &[], |r| unwrap(ep, r))?;
+            file = got.files.into_iter().next().ok_or(Error::ApiChanged {
+                endpoint: ep,
+                field: "files".into(),
+            })?;
+        }
+        Err(Error::Api {
+            endpoint: ep,
+            code: 0,
+            message: format!("{name} was not accepted: {}", file.status),
+        })
+    }
+
+    fn solve_pow(&self, target: &str) -> Result<String, Error> {
         let ep = endpoints::POW_CHALLENGE;
-        let body = json!({ "target_path": endpoints::POW_TARGET });
-        let data: types::PowData = self.request(ep, Some(&body), None, |r| unwrap(ep, r))?;
+        let body = json!({ "target_path": target });
+        let data: types::PowData =
+            self.request(ep, Payload::Json(&body), &[], |r| unwrap(ep, r))?;
         let c = data.challenge;
         let changed = |field: &str| Error::ApiChanged {
             endpoint: ep,
@@ -206,12 +287,13 @@ impl Client {
             chat_session_id: m.chat,
             parent_message_id: m.parent,
             prompt: m.prompt,
-            ref_file_ids: [],
+            ref_file_ids: m.files,
             thinking_enabled: m.think,
             search_enabled: m.search,
         })
         .expect("plain values");
-        self.request(ep, Some(&body), Some(&pow), |r| {
+        let headers = [(endpoints::POW_HEADER, pow.as_str())];
+        self.request(ep, Payload::Json(&body), &headers, |r| {
             if r.body().mime_type() == Some("text/event-stream") {
                 return stream::read(BufReader::new(r.into_body().into_reader()), on);
             }
@@ -228,8 +310,8 @@ impl Client {
     fn request<T>(
         &self,
         ep: &'static str,
-        body: Option<&Value>,
-        pow: Option<&str>,
+        payload: Payload,
+        extra: &[(&str, &str)],
         read: impl FnOnce(Response<Body>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let start = Instant::now();
@@ -240,9 +322,7 @@ impl Client {
             endpoints::CLIENT_PLATFORM,
             endpoints::CLIENT_VERSION,
         ];
-        if let Some(pow) = pow {
-            headers.push((endpoints::POW_HEADER, pow));
-        }
+        headers.extend_from_slice(extra);
         if self.window.is_none() && self.log.is_some() {
             eprintln!("{ep}: user-agent: {USER_AGENT}");
             for (name, value) in &headers {
@@ -250,32 +330,30 @@ impl Client {
                 eprintln!("{ep}: {name}: {}", if secret { "(hidden)" } else { value });
             }
         }
-        let sent = match (&self.window, body) {
-            (Some(window), body) => self.page_request(window, ep, &url, body),
-            (None, body) => match body {
-                None => {
-                    let (key, value) = endpoints::LIST_SESSIONS_QUERY;
-                    let mut r = self.agent.get(&url).query(key, value);
-                    for (name, value) in &headers {
-                        r = r.header(*name, *value);
-                    }
-                    r.call()
-                }
-                Some(body) => {
-                    let mut r = self
-                        .agent
-                        .post(&url)
-                        .header("content-type", "application/json");
-                    for (name, value) in &headers {
-                        r = r.header(*name, *value);
-                    }
-                    r.send(body.to_string())
-                }
+        let network = |e: ureq::Error| Error::Network {
+            endpoint: ep,
+            message: e.to_string(),
+        };
+        let post = |kind: &str| {
+            let mut r = self.agent.post(&url).header("content-type", kind);
+            for (name, value) in &headers {
+                r = r.header(*name, *value);
             }
-            .map_err(|e| Error::Network {
-                endpoint: ep,
-                message: e.to_string(),
-            }),
+            r
+        };
+        let sent = match (&self.window, payload) {
+            (Some(window), payload) => self.page_request(window, ep, &url, payload),
+            (None, Payload::Query((key, value))) => {
+                let mut r = self.agent.get(&url).query(key, value);
+                for (name, value) in &headers {
+                    r = r.header(*name, *value);
+                }
+                r.call().map_err(network)
+            }
+            (None, Payload::Json(body)) => post("application/json")
+                .send(body.to_string())
+                .map_err(network),
+            (None, Payload::Bytes(kind, bytes)) => post(kind).send(bytes).map_err(network),
         };
         let mut status = 0;
         let result = sent.and_then(|response| {
@@ -305,6 +383,28 @@ impl Client {
     }
 }
 
+/// One file as a form upload: the content type and the body.
+fn multipart(name: &str, mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    let edge = format!(
+        "----ds{:x}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .collect();
+    let mut body = format!(
+        "--{edge}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\
+         Content-Type: {mime}\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{edge}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={edge}"), body)
+}
+
 impl Client {
     /// A call made by the browser, as an ordinary response. The page supplies
     /// its own `authorization`.
@@ -313,14 +413,13 @@ impl Client {
         window: &Browser,
         ep: &'static str,
         url: &str,
-        body: Option<&Value>,
+        payload: Payload<'_>,
     ) -> Result<Response<Body>, Error> {
-        let url = match body {
-            Some(_) => url.to_string(),
-            None => {
-                let (key, value) = endpoints::LIST_SESSIONS_QUERY;
-                format!("{url}?{key}={value}")
-            }
+        let (url, body) = match payload {
+            Payload::Query((key, value)) => (format!("{url}?{key}={value}"), None),
+            Payload::Json(body) => (url.to_string(), Some(body)),
+            // `upload` refuses browser mode before this
+            Payload::Bytes(..) => (url.to_string(), None),
         };
         let mut headers = vec![endpoints::CLIENT_PLATFORM, endpoints::CLIENT_VERSION];
         if body.is_some() {
