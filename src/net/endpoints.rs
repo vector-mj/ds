@@ -35,3 +35,14 @@ pub const POW_ALGORITHM: &str = "DeepSeekHashV1";
 pub const HUMAN_CHECK_HEADER: &str = "x-amzn-waf-action";
 /// Body `code` for a bad or expired login token.
 pub const INVALID_TOKEN: i64 = 40003;
+
+/// The website, for the browser tab and for signing in.
+pub const SITE: &str = "https://chat.deepseek.com";
+/// A chat's page is the site, this, and the chat id.
+pub const CHAT_PAGE: &str = "/a/chat/s/";
+/// Local storage entry holding `{"value": <login token>}`.
+pub const TOKEN_KEY: &str = "userToken";
+/// The message box on a chat page. Not in the recording: assumed.
+pub const MESSAGE_BOX: &str = "textarea";
+/// The cookies `ds login --cookies` may load.
+pub const COOKIE_DOMAIN: &str = "deepseek.com";

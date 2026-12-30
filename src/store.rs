@@ -48,6 +48,38 @@ pub fn token() -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
+/// The Chrome profile ds signs in with.
+pub fn profile() -> io::Result<PathBuf> {
+    Ok(dir()?.join("chrome"))
+}
+
+/// Removes the login, profile and saved chats; names what would not go.
+pub fn forget() -> Vec<String> {
+    let Ok(dir) = dir() else {
+        return vec!["the ds folder".into()];
+    };
+    let mut failed = Vec::new();
+    for name in [
+        "token",
+        "chats.json",
+        "daemon",
+        "ds.sock",
+        "debug.log",
+        "chrome",
+    ] {
+        let path = dir.join(name);
+        let removed = match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(&path),
+            Ok(_) => fs::remove_file(&path),
+            Err(e) => Err(e),
+        };
+        if removed.is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
+            failed.push(path.display().to_string());
+        }
+    }
+    failed
+}
+
 /// The user's own instructions, `system.md`.
 pub fn system_prompt() -> Option<String> {
     let text = fs::read_to_string(dir().ok()?.join("system.md")).ok()?;

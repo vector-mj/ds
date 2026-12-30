@@ -58,6 +58,7 @@ struct App {
     auto: bool,
     think: bool,
     search: bool,
+    browser: bool,
     scroll: usize,
     dir: PathBuf,
     status: String,
@@ -74,7 +75,7 @@ struct App {
     quit: bool,
 }
 
-pub fn run(debug: bool) -> Result<(), String> {
+pub fn run(debug: bool, browser: bool) -> Result<(), String> {
     // no terminal, no approvals: so no screen
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("`ds agents` needs a terminal".into());
@@ -94,6 +95,7 @@ pub fn run(debug: bool) -> Result<(), String> {
         auto: false,
         think: false,
         search: false,
+        browser,
         scroll: 0,
         dir: std::env::current_dir().map_err(|e| e.to_string())?,
         status: String::new(),
@@ -375,6 +377,7 @@ impl App {
             dir: self.dir.clone(),
             think: self.think,
             search: self.search,
+            browser: self.browser,
         };
         match self.request(request) {
             Some(Reply {

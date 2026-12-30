@@ -1,5 +1,6 @@
 //! All DeepSeek traffic goes through this module; `Client` is the way in.
 
+mod browser;
 mod endpoints;
 mod pow;
 mod stream;
@@ -14,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use ureq::{Body, http::Response};
 
+pub use browser::{login as browser_login, login_with_cookies as cookie_login};
 pub use types::Session;
 
 const USER_AGENT: &str = concat!("ds/", env!("CARGO_PKG_VERSION"));
@@ -57,13 +59,13 @@ impl fmt::Display for Error {
             Error::HumanCheck { endpoint } => {
                 write!(
                     f,
-                    "{endpoint}: DeepSeek asks for a human check (browser mode is not built yet)"
+                    "{endpoint}: DeepSeek asks for a human check (run again with --browser)"
                 )
             }
             Error::Refused { endpoint } => {
                 write!(
                     f,
-                    "{endpoint}: DeepSeek refused the direct request (browser mode is not built yet)"
+                    "{endpoint}: DeepSeek refused the direct request (run again with --browser)"
                 )
             }
             Error::SlowDown {
@@ -107,6 +109,8 @@ pub struct Message<'a> {
     pub prompt: &'a str,
     pub think: bool,
     pub search: bool,
+    /// Send through the Chrome window with this profile, not directly.
+    pub browser: Option<&'a std::path::Path>,
 }
 
 pub struct Client {
@@ -178,6 +182,10 @@ impl Client {
     /// Sends once. Never retries: that is the user's call. When `on` returns
     /// false the reply is left unread and the connection closed.
     pub fn send_message(&self, m: Message, on: &mut dyn FnMut(Event) -> bool) -> Result<(), Error> {
+        if let Some(profile) = m.browser {
+            // the page picks the parent message and its own thinking and search switches
+            return browser::send(profile, m.chat, m.prompt, on);
+        }
         let ep = endpoints::COMPLETION;
         let pow = self.check_pow()?;
         let body = serde_json::to_value(types::Completion {

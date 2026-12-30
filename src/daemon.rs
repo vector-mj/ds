@@ -97,6 +97,7 @@ pub enum Request {
         dir: PathBuf,
         think: bool,
         search: bool,
+        browser: bool,
     },
     Stop {
         chat: String,
@@ -171,6 +172,7 @@ struct Job {
     think: bool,
     search: bool,
     with_system: bool,
+    browser: bool,
 }
 
 #[derive(Default)]
@@ -275,6 +277,7 @@ impl State {
             think,
             search,
             with_system,
+            browser: false,
         })
     }
 
@@ -505,8 +508,9 @@ impl Server {
                 dir,
                 think,
                 search,
+                browser,
             } => self
-                .send(chat, &prompt, &shown, dir, think, search)
+                .send(chat, &prompt, &shown, dir, (think, search, browser))
                 .map(|id| reply.sent = Some(id)),
             Request::Stop { chat } => self.state.lock().unwrap().stop(&chat),
             Request::Pin { chat } => self
@@ -544,8 +548,7 @@ impl Server {
         prompt: &str,
         shown: &str,
         dir: PathBuf,
-        think: bool,
-        search: bool,
+        (think, search, browser): (bool, bool, bool),
     ) -> Result<String, String> {
         let id = match chat {
             Some(id) => id,
@@ -570,7 +573,8 @@ impl Server {
         };
         let job = {
             let mut state = self.state.lock().unwrap();
-            let job = state.begin(&id, prompt, shown, think, search)?;
+            let mut job = state.begin(&id, prompt, shown, think, search)?;
+            job.browser = browser;
             state.chat(&id)?.dir.get_or_insert(dir);
             job
         };
@@ -589,12 +593,16 @@ impl Server {
             .map(|c| c.code.clone())
             .unwrap_or_default();
         let mut reader = Reader::new(&code);
+        let profile = job.browser.then(store::profile).transpose();
+        // no folder is already an error everywhere else: fall back to direct
+        let profile = profile.ok().flatten();
         let message = Message {
             chat: &job.chat,
             parent: job.parent,
             prompt: &job.prompt,
             think: job.think,
             search: job.search,
+            browser: profile.as_deref(),
         };
         let result = self.client.send_message(message, &mut |event| {
             self.state.lock().unwrap().event(&job, &mut reader, event)
