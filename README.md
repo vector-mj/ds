@@ -43,12 +43,16 @@ Files live in `~/.config/ds` (`%APPDATA%\ds` on Windows).
 ## Use
 
 ```
-ds "question"                    # new chat, streams the answer, exits
+ds Hey how are you?              # new chat, streams the answer, exits
 ds -f main.rs "explain this"     # with a file or folder (or @path in the question)
 cat error.log | ds "why?"        # with piped text
 ds agents                        # all your chats; press ? for the keys
 ds doctor                        # which DeepSeek call is broken, if any
 ```
+
+Quotes are optional, but your shell reads the line before `ds` does. Quote
+questions containing `' " ; & | < > ( ) $` or a backquote. In zsh a `?` or `*`
+needs quotes too, unless you add `alias ds='noglob ds'`.
 
 `--browser [NAME]` uses a real browser window instead of direct requests, where
 you can solve any human check. `NAME` is `chrome` (the default), `chromium`,

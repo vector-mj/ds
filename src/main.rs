@@ -15,7 +15,7 @@ use crossterm::terminal;
 
 use net::{Client, Event, Message};
 
-const USAGE: &str = "usage: ds [-f PATH]... \"question\"   (also reads piped text)
+const USAGE: &str = "usage: ds [-f PATH]... question...   (also reads piped text)
        ds agents
        ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
        --debug logs each call. --browser [NAME] uses a real browser window: chrome (default), chromium,
@@ -44,7 +44,7 @@ fn main() -> ExitCode {
         ["doctor", "--send"] => doctor(debug, &browser, true),
         ["agents"] => client(debug).and_then(|_| ui::run(debug, browser.clone())),
         ["__daemon"] => client(debug).and_then(|c| daemon::serve(c).map_err(|e| e.to_string())),
-        ["login" | "logout" | "doctor" | "agents" | "__daemon", ..] => Err(USAGE.to_string()),
+        // anything else is a question, even one that starts with "login" or "doctor"
         _ => ask(debug, browser, &words),
     };
     match result {
