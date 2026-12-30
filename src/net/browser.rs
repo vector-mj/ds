@@ -428,7 +428,10 @@ fn send_in(
     tab.call("Page.navigate", json!({ "url": url }))?;
     let element = format!("document.querySelector('{}')", endpoints::MESSAGE_BOX);
     // a human check may come first, so allow the user time
-    tab.wait_for(&format!("!!{element}"), CHECK_WAIT)?;
+    // only ever type into this chat: a sign-in can land on another page
+    let ready = format!("!!{element} && location.pathname.endsWith('/{chat}')");
+    tab.wait_for(&ready, CHECK_WAIT)
+        .map_err(|_| failed("the chat page did not open; sign in with `ds login` first"))?;
     tab.evaluate(&format!("{element}.focus()"))?;
     tab.call("Input.insertText", json!({ "text": prompt }))?;
     let enter = json!({ "type": "keyDown", "key": "Enter", "code": "Enter", "text": "\r",

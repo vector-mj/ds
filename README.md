@@ -51,7 +51,7 @@ ds doctor                        # which DeepSeek call is broken, if any
 ```
 
 `--browser` sends through a real Chrome window, where you can solve any human
-check. It needs a desktop. `--debug` logs each call to `debug.log`.
+check. It needs a desktop and a profile signed in with `ds login`. `--debug` logs each call to `debug.log`.
 
 `system.md` in the config folder holds your own instructions; `/system` edits it.
 
