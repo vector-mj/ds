@@ -7,10 +7,13 @@ use serde::{Deserialize, Serialize};
 use crate::{actions, store};
 
 #[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Allow {
     pub entries: Vec<Entry>,
     /// Folders where DeepSeek changed a file since the user last said yes.
     edited: Vec<PathBuf>,
+    /// Places outside a folder that its commands may use: (folder, place).
+    access: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -62,6 +65,38 @@ impl Allow {
             Ok(n) if (1..=self.entries.len()).contains(&n) => Ok(self.entries.remove(n - 1)),
             _ => Err(format!("no entry {number}")),
         }
+    }
+
+    /// Lets commands of `dir` use `path`, given as the user typed it.
+    pub fn grant(&mut self, dir: &Path, path: &str) -> Result<PathBuf, String> {
+        let typed = match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+            _ => dir.join(path),
+        };
+        let full = typed.canonicalize().map_err(|e| format!("{path}: {e}"))?;
+        let own = store::dir().and_then(|d| d.canonicalize());
+        if own.is_ok_and(|own| own.starts_with(&full)) {
+            return Err("that holds your ds login, so it is not given out".into());
+        }
+        let entry = (dir.to_path_buf(), full.clone());
+        if !self.access.contains(&entry) {
+            self.access.push(entry);
+        }
+        Ok(full)
+    }
+
+    pub fn granted(&self, dir: &Path) -> Vec<PathBuf> {
+        let here = self.access.iter().filter(|(d, _)| d == dir);
+        here.map(|(_, path)| path.clone()).collect()
+    }
+
+    /// `number` counts from 1 among this folder's places.
+    pub fn revoke(&mut self, dir: &Path, number: &str) -> Result<(), String> {
+        let n = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        let place = n.and_then(|n| self.granted(dir).into_iter().nth(n));
+        let place = place.ok_or_else(|| format!("no entry {number}"))?;
+        self.access.retain(|(d, p)| !(d == dir && *p == place));
+        Ok(())
     }
 
     /// DeepSeek wrote a file: the next command here is asked again.

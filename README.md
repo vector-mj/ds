@@ -127,6 +127,23 @@ A command marked `⚠ DANGER` is always asked, and so is the next command after
 DeepSeek changes a file there. An allowed command runs code from your project, so
 use this only where you could undo damage.
 
+## Commands stay in their folder
+
+On Linux, a command DeepSeek asks for can read and write only the chat's folder
+and `/tmp`, and read system folders such as `/usr` and `/etc`. The kernel
+enforces this. Give it another place when it needs one:
+
+```
+/access ~/.cargo       # for this folder's commands, read and write
+/access                # list
+/access remove 1
+```
+
+At `Run?`, a named path outside is shown, and `g` gives access and runs. This
+limits files only, not the network or local services, so it guards against
+mistakes, not a determined attack. Your own `!` commands are not limited.
+Windows has no such limit.
+
 ## Skills
 
 Instructions you can add to a chat: one Markdown file per skill in

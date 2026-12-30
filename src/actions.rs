@@ -378,7 +378,9 @@ pub struct Running {
 }
 
 /// Starts an approved command in `dir`, with no input.
-pub fn start(dir: &Path, command: &str) -> Result<Running, String> {
+/// `limit`: the folders the command may use besides `dir`; `None` for the
+/// user's own commands, which are not limited.
+pub fn start(dir: &Path, command: &str, limit: Option<&[PathBuf]>) -> Result<Running, String> {
     let mut shell = if cfg!(windows) {
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
@@ -391,13 +393,21 @@ pub fn start(dir: &Path, command: &str) -> Result<Running, String> {
     // its own group, so stopping it also stops what it started
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut shell, 0);
-    let mut child = shell
+    shell
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not start the command: {e}"))?;
+        .stderr(Stdio::piped());
+    let mut child = match limit {
+        Some(more) => {
+            let mut dirs = vec![dir.to_path_buf()];
+            dirs.extend_from_slice(more);
+            crate::sandbox::spawn(&mut shell, &dirs)?
+        }
+        None => shell
+            .spawn()
+            .map_err(|e| format!("could not start the command: {e}"))?,
+    };
     let output = Arc::new(Mutex::new(Output::default()));
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [
         child
@@ -628,7 +638,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn commands_run_and_stop() {
-        let mut run = start(Path::new("/"), "echo out; echo err >&2; exit 3").unwrap();
+        let mut run = start(Path::new("/"), "echo out; echo err >&2; exit 3", None).unwrap();
         let (output, status) = loop {
             if let Some(done) = run.poll() {
                 break done;
@@ -636,7 +646,7 @@ mod tests {
         };
         assert!(output.contains("out") && output.contains("err"));
         assert_eq!(status, "exit 3");
-        let mut run = start(Path::new("/"), "sleep 30 & sleep 30").unwrap();
+        let mut run = start(Path::new("/"), "sleep 30 & sleep 30", None).unwrap();
         run.kill();
         while run.poll().is_none() {}
         assert!(run.seconds() < 5);

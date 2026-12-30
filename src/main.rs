@@ -4,6 +4,7 @@ mod blocks;
 mod context;
 mod daemon;
 mod net;
+mod sandbox;
 mod store;
 mod ui;
 

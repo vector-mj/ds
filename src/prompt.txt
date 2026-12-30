@@ -30,4 +30,6 @@ When you do use blocks:
 - Never repeat file contents outside a block.
 - Edit existing files; don't rewrite them.
 - At most one command per reply, always last. Wait for its output.
+- Commands can use only the current folder. If you need another place, ask the
+  user to allow it with /access PATH.
 - Ask to read a file before editing one you have not seen.

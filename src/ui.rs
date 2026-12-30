@@ -20,6 +20,7 @@ use crate::actions::{self, Change, Running, visible};
 use crate::allow::Allow;
 use crate::blocks::{self, Block};
 use crate::daemon::{self, Action, Chat, Reply, Request, Row, Who};
+use crate::sandbox;
 use crate::{context, store};
 
 const SPINNER: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
@@ -37,6 +38,7 @@ Type in the list and press Enter to start a chat.
 In a chat, Tab on an empty box picks a code block: s saves it, r runs it.
 a asks again for a broken block.
 /system   /system resend   /think   /search
+/access [PATH | remove N]: places outside the folder that commands may use
 /allow [COMMAND | remove N]: what auto mode runs without asking
 /skills lists, /skill NAME... (Tab completes) sends with your next message";
 
@@ -365,7 +367,7 @@ impl App {
                     Ok(())
                 });
                 self.auto_ran = false;
-                match actions::start(&self.root(), &command) {
+                match actions::start(&self.root(), &command, Some(&self.granted())) {
                     Ok(running) => self.running = Some((id, command, running)),
                     Err(why) => match id {
                         Some(id) => self.resolve(id, why),
@@ -464,6 +466,9 @@ impl App {
             t if t == "/allow" || t.starts_with("/allow ") => {
                 self.allow_command(t["/allow".len()..].trim());
             }
+            t if t == "/access" || t.starts_with("/access ") => {
+                self.access_command(t["/access".len()..].trim());
+            }
             "/system resend" => match self.view.clone() {
                 Some(chat) => {
                     self.request(Request::ResendSystem { chat });
@@ -524,12 +529,40 @@ impl App {
         }
     }
 
+    /// What commands of this folder may use besides it.
+    fn granted(&self) -> Vec<PathBuf> {
+        let list = Allow::file().map(|f| Allow::load(&f));
+        list.unwrap_or_default().granted(&self.root())
+    }
+
+    /// `/access`, `/access PATH`, `/access remove N`, for the chat's folder.
+    fn access_command(&mut self, rest: &str) {
+        if rest.is_empty() {
+            let here: Vec<String> = self
+                .granted()
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("{}. {}", i + 1, p.display()))
+                .collect();
+            self.status = match here.is_empty() {
+                true => "Commands reach only this folder. /access PATH adds a place.".into(),
+                false => visible(&format!("Commands also reach: {}", here.join("  "))),
+            };
+        } else if let Some(number) = rest.strip_prefix("remove ") {
+            if self.change_allow(|list, dir| list.revoke(dir, number.trim())) {
+                self.status = "Removed.".into();
+            }
+        } else if self.change_allow(|list, dir| list.grant(dir, rest).map(drop)) {
+            self.status = visible(&format!("Commands may now use {rest}"));
+        }
+    }
+
     fn allows(&self, command: &str) -> bool {
         Allow::file().is_ok_and(|f| Allow::load(&f).runs(&self.root(), command))
     }
 
     fn run_allowed(&mut self, id: u64, command: String) {
-        match actions::start(&self.root(), &command) {
+        match actions::start(&self.root(), &command, Some(&self.granted())) {
             Ok(running) => {
                 self.status = visible(&format!("auto-ran: {command}"));
                 self.auto_ran = true;
@@ -592,7 +625,7 @@ impl App {
         } else if self.pastes.iter().any(|(tag, _)| command.contains(tag)) {
             self.status = "Type the command: a long paste is not run.".into();
         } else if !command.is_empty() {
-            match actions::start(&self.root(), command) {
+            match actions::start(&self.root(), command, None) {
                 Ok(running) => {
                     self.auto_ran = false;
                     self.running = Some((None, command.into(), running));
@@ -861,6 +894,23 @@ impl App {
             }
             return;
         }
+        if let (KeyCode::Char('g'), Some((Ask::Run(_, command), _))) = (key.code, &self.ask)
+            && key.modifiers.is_empty()
+        {
+            let places = sandbox::outside(command, &self.root(), &self.granted());
+            if places.is_empty() {
+                return;
+            }
+            let given = self.change_allow(|list, dir| {
+                places
+                    .iter()
+                    .try_for_each(|p| list.grant(dir, &p.display().to_string()).map(drop))
+            });
+            if given && let Some((ask, _)) = self.ask.take() {
+                self.answer(ask, true);
+            }
+            return;
+        }
         let yes = match key.code {
             KeyCode::Char(c)
                 if !key
@@ -1065,7 +1115,15 @@ impl App {
             ),
             Ask::Run(id, command) => {
                 let always = id.is_some() && actions::dangers(command).is_empty();
-                let keys = if always { "y/N/a=always" } else { "y/N" };
+                let mut keys = String::from("y/N");
+                if always {
+                    keys += "/a=always";
+                }
+                if sandbox::ENFORCED
+                    && !sandbox::outside(command, &self.root(), &self.granted()).is_empty()
+                {
+                    keys += "/g=give access";
+                }
                 (command.clone(), format!("Run? [{keys}]"))
             }
             Ask::SendResults => (
@@ -1104,6 +1162,20 @@ impl App {
             )));
         }
         if let Ask::Run(_, command) = ask {
+            let root = self.root();
+            let warn = |text: String| Line::styled(text, Style::new().fg(Color::Yellow));
+            if !sandbox::ENFORCED {
+                out.push(warn("⚠ This system cannot limit it to the folder.".into()));
+            } else {
+                for place in sandbox::outside(command, &root, &self.granted()) {
+                    let place = visible(&place.display().to_string());
+                    out.push(warn(format!("⚠ outside this folder, blocked: {place}")));
+                }
+                let own = store::dir().and_then(|d| d.canonicalize());
+                if own.is_ok_and(|own| root.canonicalize().is_ok_and(|r| own.starts_with(r))) {
+                    out.push(warn("⚠ This folder holds your ds login.".into()));
+                }
+            }
             let dangers = actions::dangers(command);
             if !dangers.is_empty() {
                 out.push(Line::styled(
