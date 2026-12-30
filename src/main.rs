@@ -22,8 +22,11 @@ const USAGE: &str = "usage: ds [-f PATH]... question...   (also reads piped text
        ds :CODE question...     continue one, by its code or a word of its title
        ds ls (or ds list)       list the chats to continue
        ds agents
+       ds stop|continue|pin|delete :CODE     (pin again to unpin)
+       ds rename :CODE new title
+       ds access [add PATH | remove N]       places outside this folder for commands
        ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
-       ds allow [remove N]      commands auto mode runs without asking
+       ds allow [add COMMAND | remove N]     commands auto mode runs without asking
        -k NAME sends a skill along (repeat for more); `ds skills` lists them.
        -t/--think turns DeepThink on, -s/--search turns Search on.
        --debug logs each call. --browser [NAME] uses a real browser window: chrome (default), chromium,
@@ -52,9 +55,19 @@ fn main() -> ExitCode {
         ["skills"] => list_skills(),
         ["allow"] => allowed(None),
         ["allow", "remove", number] => allowed(Some(number)),
+        ["allow", "add", _, ..] => allow_add(&words[2..].join(" ")),
+        ["access"] => access(None),
+        ["access", verb @ ("add" | "remove"), what] => access(Some((verb, what))),
+        ["stop" | "continue" | "pin" | "delete", code] if code.starts_with(':') => {
+            manage(debug, browser, words[0], code, String::new())
+        }
+        ["rename", code, _, ..] if code.starts_with(':') => {
+            manage(debug, browser, "rename", code, words[2..].join(" "))
+        }
         ["doctor"] => doctor(debug, &browser, false),
         ["doctor", "--send"] => doctor(debug, &browser, true),
-        ["agents"] => client(debug).and_then(|_| ui::run(debug, browser.clone())),
+        // the screen uploads with this client, so it must not log over the screen
+        ["agents"] => client(false).and_then(|c| ui::run(debug, browser.clone(), c)),
         ["__daemon"] => client(debug).and_then(|c| daemon::serve(c).map_err(|e| e.to_string())),
         // anything else is a question, even one that starts with "login" or "doctor"
         _ => ask(debug, browser, &words),
@@ -262,12 +275,103 @@ fn list(debug: bool, browser: Option<String>) -> Result<(), String> {
     for chat in chats()?.iter().take(20) {
         let _ = writeln!(
             out,
-            ":{}  {}",
+            ":{}  {}{}",
             chat.code,
+            if chat.pinned { "* " } else { "" },
             clean(&chat.title).replace('\n', " ")
         );
     }
     Ok(())
+}
+
+/// `ds stop|continue|pin|delete|rename :CODE`
+fn manage(
+    debug: bool,
+    browser: Option<String>,
+    what: &str,
+    code: &str,
+    title: String,
+) -> Result<(), String> {
+    client(debug)?;
+    daemon::ensure(debug)?;
+    let chat = find_chat(&To::Named(&code[1..]))?.ok_or("no such chat")?;
+    let name = chats()?
+        .into_iter()
+        .find(|r| r.id == chat)
+        .map_or_else(String::new, |r| clean(&r.title));
+    let request = match what {
+        "stop" => daemon::Request::Stop { chat: chat.clone() },
+        "continue" => daemon::Request::Continue {
+            chat: chat.clone(),
+            browser,
+        },
+        "pin" => daemon::Request::Pin {
+            chat: chat.clone(),
+            browser,
+        },
+        "rename" => daemon::Request::Rename {
+            chat: chat.clone(),
+            title,
+            browser,
+        },
+        _ => {
+            if !confirm(&format!("Delete \"{name}\" from DeepSeek for good?")) {
+                return Err("Nothing was deleted.".into());
+            }
+            daemon::Request::Delete {
+                chat: chat.clone(),
+                browser,
+            }
+        }
+    };
+    let reply = daemon::call(request).map_err(|e| format!("background process: {e}"))?;
+    if let Some(error) = reply.error {
+        return Err(error);
+    }
+    if what == "continue" {
+        return follow(chat);
+    }
+    let done = match what {
+        "stop" => "stopped",
+        "rename" => "renamed",
+        "delete" => "deleted",
+        _ if reply.rows.iter().any(|r| r.id == chat && r.pinned) => "pinned",
+        _ => "unpinned",
+    };
+    let _ = writeln!(io::stdout(), "{done}: {name}");
+    Ok(())
+}
+
+fn allow_add(command: &str) -> Result<(), String> {
+    let file = allow::Allow::file()?;
+    let mut list = allow::Allow::load(&file);
+    let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    list.add(&dir, command)?;
+    list.save(&file)
+}
+
+/// `ds access`: what commands may use outside the current folder.
+fn access(change: Option<(&str, &str)>) -> Result<(), String> {
+    let file = allow::Allow::file()?;
+    let mut list = allow::Allow::load(&file);
+    let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    match change {
+        Some(("add", path)) => {
+            list.grant(&dir, path)?;
+            list.save(&file)
+        }
+        Some((_, number)) => {
+            list.revoke(&dir, number)?;
+            list.save(&file)
+        }
+        None => {
+            for (i, path) in list.granted(&dir).iter().enumerate() {
+                let path = clean(&path.display().to_string());
+                let _ = writeln!(io::stdout(), "{}  {path}", i + 1);
+            }
+            Ok(())
+        }
+    }
 }
 
 /// `ds allow`: what auto mode runs without asking.
@@ -370,7 +474,7 @@ fn follow(id: String) -> Result<(), String> {
         let answer = &chat.messages[from..];
         let text = answer
             .iter()
-            .find(|m| m.who == daemon::Who::Reply)
+            .rfind(|m| m.who == daemon::Who::Reply)
             .map_or("", |m| m.text.as_str());
         if let Some(new) = text.get(printed..).filter(|n| !n.is_empty()) {
             printed = text.len();
@@ -382,7 +486,12 @@ fn follow(id: String) -> Result<(), String> {
             if !at_line_start {
                 let _ = writeln!(out);
             }
-            if let Some(note) = answer.iter().find(|m| m.who == daemon::Who::Note) {
+            if let Some(note) = answer
+                .iter()
+                .rev()
+                .take_while(|m| m.who != daemon::Who::Reply)
+                .find(|m| m.who == daemon::Who::Note)
+            {
                 return Err(clean(&note.text));
             }
             if io::stderr().is_terminal() {

@@ -154,6 +154,11 @@ rest. Ctrl+T pins or unpins a chat on DeepSeek. `/rename TITLE`
 renames the open chat. `/delete` removes it from DeepSeek
 for good, after you type `/delete yes`.
 
+The same from the shell: `ds stop :CODE`, `ds continue :CODE`, `ds pin :CODE`,
+`ds rename :CODE new title`, `ds delete :CODE`, `ds allow add COMMAND` and
+`ds access add PATH`. In `ds agents`, `@photo.png` or `@paper.pdf` attaches an
+image or PDF (direct mode only).
+
 ## Undo
 
 `/undo` in `ds agents` takes back DeepSeek's last file change, unless the file
@@ -179,7 +184,6 @@ stays in the chat's history; start a new chat to drop it.
 ## Limits
 
 - Only the first page of the chat list is fetched.
-- Images and PDFs attach only with `ds -f FILE "question"` in direct mode, not
-  in browser mode or `ds agents`.
+- Images and PDFs attach only in direct mode, not in browser mode.
 - A chat made on the website is loaded the first time it is opened or continued.
 - On a Mac, as on Windows, commands are not limited to their folder.

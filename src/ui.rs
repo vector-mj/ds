@@ -20,6 +20,7 @@ use crate::actions::{self, Change, Running, visible};
 use crate::allow::Allow;
 use crate::blocks::{self, Block};
 use crate::daemon::{self, Action, Chat, Reply, Request, Row, Who};
+use crate::net::Client;
 use crate::sandbox;
 use crate::{context, store};
 
@@ -68,6 +69,9 @@ struct App {
     think: bool,
     search: bool,
     browser: Option<String>,
+    api: Client,
+    /// ids of images and PDFs going with the next message
+    uploads: Vec<String>,
     scroll: usize,
     dir: PathBuf,
     status: String,
@@ -90,7 +94,7 @@ struct App {
     quit: bool,
 }
 
-pub fn run(debug: bool, browser: Option<String>) -> Result<(), String> {
+pub fn run(debug: bool, browser: Option<String>, api: Client) -> Result<(), String> {
     // no terminal, no approvals: so no screen
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("`ds agents` needs a terminal".into());
@@ -111,6 +115,8 @@ pub fn run(debug: bool, browser: Option<String>) -> Result<(), String> {
         think: false,
         search: false,
         browser,
+        api,
+        uploads: Vec::new(),
         scroll: 0,
         dir: std::env::current_dir().map_err(|e| e.to_string())?,
         status: String::new(),
@@ -419,7 +425,7 @@ impl App {
         skills: Vec<String>,
     ) -> bool {
         let request = Request::Send {
-            files: Vec::new(),
+            files: std::mem::take(&mut self.uploads),
             skills,
             chat,
             prompt,
@@ -715,6 +721,7 @@ impl App {
         }
         let root = self.root();
         let mut parts = Vec::new();
+        let mut uploads = Vec::new();
         for word in typed.split_whitespace() {
             let Some(path) = word
                 .strip_prefix('@')
@@ -723,15 +730,20 @@ impl App {
             else {
                 continue;
             };
+            if let Some(mime) = context::upload_type(&path) {
+                uploads.push((path, mime));
+                continue;
+            }
             match context::gather(&path) {
                 Ok((found, _)) => parts.extend(found),
                 Err(why) => return self.status = visible(&why),
             }
         }
-        if !parts.is_empty() && self.listed != typed {
+        if !(parts.is_empty() && uploads.is_empty()) && self.listed != typed {
             let list: Vec<String> = parts
                 .iter()
                 .map(|p| format!("{} ({} B)", p.name, p.text.len()))
+                .chain(uploads.iter().map(|(p, _)| p.display().to_string()))
                 .collect();
             let total: usize = parts.iter().map(|p| p.text.len()).sum();
             let warn = match parts.iter().any(context::looks_secret) {
@@ -762,6 +774,21 @@ impl App {
             Err(why) => return self.status = visible(&why),
         };
         let prompt = above + &context::prompt(&parts, &text);
+        self.uploads.clear();
+        for (path, mime) in uploads {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let sent = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    let window = self.browser.as_deref().map(crate::window).transpose()?;
+                    let api = self.api.via(window);
+                    api.upload(&name, mime, &bytes).map_err(|e| e.to_string())
+                });
+            match sent {
+                Ok(id) => self.uploads.push(id),
+                Err(why) => return self.status = visible(&format!("{name}: {why}")),
+            }
+        }
         if self.send_to(chat, prompt, typed.into(), skills) {
             self.skills = Default::default();
             self.input.clear();
