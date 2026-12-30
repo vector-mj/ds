@@ -30,21 +30,62 @@ const FOLD: usize = 20;
 /// Keys pressed sooner than this after a question appears are not answers to it.
 const SETTLE: Duration = Duration::from_millis(400);
 
-const HELP: &str = "↑↓ move   Enter/→ open   ← back (empty box)   Esc close
-Space peek and reply   Alt+1..9 jump   Ctrl+T pin   Ctrl+F find
-Ctrl+X stop   Ctrl+O expand   Shift+Tab auto mode   Ctrl+C stop command / quit
-Type in the list and press Enter to start a chat.
-@path attaches a file or folder (Tab completes).
-!command runs it in the chat's folder.
-In a chat, Tab on an empty box picks a code block: s saves it, r runs it.
-a asks again for a broken block.
-/system   /system resend   /think   /search
-Ctrl+X stops a reply, /continue asks for the rest.
-Ctrl+T pins; /rename TITLE and /delete (asks first) too, all on DeepSeek.
-/undo takes back the last file change   /blocks counts broken blocks
-/access [PATH | remove N]: places outside the folder that commands may use
-/allow [COMMAND | remove N]: what auto mode runs without asking
-/skills lists, /skill NAME... (Tab completes) sends with your next message";
+/// The two columns of `?`. A line that does not start with a space is a heading.
+const KEYS: &str = "\
+Move
+  ↑ ↓ Alt+1..9  select, jump
+  Enter →       open
+  ← Esc         back, close
+  Space         peek and reply
+  Ctrl+F        find
+
+Chat
+  Ctrl+T        pin or unpin
+  Ctrl+X        stop a reply
+  Ctrl+O        expand
+  Shift+Tab     auto mode
+  Ctrl+C        stop command, or quit
+
+Write
+  text Enter    new chat (in the list)
+  @path         attach (Tab completes)
+  !command      run it yourself
+  Tab           pick a code block:
+                s saves it, r runs it
+  a             re-ask a broken block";
+
+const COMMANDS: &str = "\
+This chat
+  /continue         rest of a stopped reply
+  /rename TITLE     rename it
+  /delete           delete it (asks first)
+  /undo             take back a file change
+  /blocks           count broken blocks
+
+Sending
+  /think  /search   DeepThink, web search
+  /skills           list your skills
+  /skill NAME...    send with next message
+  /system [resend]  the system prompt
+
+What commands may do
+  /access [PATH]    places outside folder
+  /access remove N
+  /allow [COMMAND]  unasked in auto mode
+  /allow remove N";
+
+/// Width a column of `?` needs, borders and gap aside.
+const COLUMN: u16 = 44;
+
+fn help_lines(text: &str) -> Vec<Line<'_>> {
+    let heading = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    text.lines()
+        .map(|line| match line.starts_with(' ') {
+            true => Line::from(line),
+            false => Line::styled(line, heading),
+        })
+        .collect()
+}
 
 /// A question waiting for `y`.
 enum Ask {
@@ -1186,10 +1227,24 @@ impl App {
         if self.help {
             let area = f.area();
             f.render_widget(Clear, area);
-            f.render_widget(
-                Paragraph::new(HELP).block(Frame_::new().borders(Borders::ALL).title("help")),
-                area,
-            );
+            let frame = Frame_::new()
+                .borders(Borders::ALL)
+                .title(" help · any key closes ");
+            let inside = frame.inner(area);
+            f.render_widget(frame, area);
+            if inside.width >= COLUMN * 2 {
+                let [left, right] =
+                    Layout::horizontal([Constraint::Length(COLUMN), Constraint::Min(COLUMN)])
+                        .areas(inside);
+                f.render_widget(Paragraph::new(help_lines(KEYS)), left);
+                f.render_widget(Paragraph::new(help_lines(COMMANDS)), right);
+            } else {
+                // ponytail: a narrow and short window cuts the end off; scroll if that bites
+                let mut lines = help_lines(KEYS);
+                lines.push(Line::default());
+                lines.extend(help_lines(COMMANDS));
+                f.render_widget(Paragraph::new(lines), inside);
+            }
         }
     }
 
@@ -1570,6 +1625,14 @@ fn age(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_fits_two_columns_of_a_small_terminal() {
+        for text in [KEYS, COMMANDS] {
+            assert!(text.lines().count() <= 22);
+            assert!(text.lines().all(|l| l.chars().count() <= COLUMN.into()));
+        }
+    }
 
     #[test]
     fn helpers() {

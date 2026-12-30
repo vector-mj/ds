@@ -18,22 +18,43 @@ use crossterm::terminal;
 
 use net::{Client, Event, Message};
 
-const USAGE: &str = "usage: ds [-f PATH]... question...   (also reads piped text)
-       ds -c question...        continue the latest chat
-       ds :CODE question...     continue one, by its code or a word of its title
-       ds ls (or ds list)       list the chats to continue
-       ds agents
-       ds stop|continue|pin|delete :CODE     (pin again to unpin)
-       ds rename :CODE new title
-       ds devices | ds training [on|off] | ds export [FILE.zip]
-       ds delete --all | ds logout --all     every chat | every device
-       ds access [add PATH | remove N]       places outside this folder for commands
-       ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
-       ds allow [add COMMAND | remove N]     commands auto mode runs without asking
-       -k NAME sends a skill along (repeat for more); `ds skills` lists them.
-       -t/--think turns DeepThink on, -s/--search turns Search on.
-       --debug logs each call. --browser [NAME] uses a real browser window: chrome (default), chromium,
-       edge, brave, vivaldi, opera or firefox.";
+const USAGE: &str = "\
+ds: DeepSeek's web chat in the terminal
+
+Ask
+  ds question...                     new chat; also reads piped text
+  ds -c question...                  continue the latest chat
+  ds :CODE question...               continue one, by code or a word of its title
+      -f PATH                        attach a file (repeat for more)
+      -k NAME                        send a skill along (see `ds skills`)
+      -t, --think                    DeepThink
+      -s, --search                   web search
+
+Chats
+  ds agents                          the full screen (? for its keys)
+  ds ls                              list the chats and their codes
+  ds stop|continue|delete :CODE
+  ds pin :CODE                       again to unpin
+  ds rename :CODE new title
+  ds delete --all                    every chat
+
+Account
+  ds login [--token | --cookies FILE]
+  ds logout [--all]                  --all: every device
+  ds devices                         where you are signed in
+  ds training [on|off]               may DeepSeek train on your chats
+  ds export [FILE.zip]               download your data export
+  ds doctor [--send]                 check that the calls work
+
+What commands may do
+  ds allow [add COMMAND | remove N]  run without asking in auto mode
+  ds access [add PATH | remove N]    places outside this folder
+
+Anywhere
+  --browser [NAME]                   use a real browser window: chrome (default),
+                                     chromium, edge, brave, vivaldi, opera, firefox
+  --debug                            log each call
+  -h, --help                         this text";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,6 +73,10 @@ fn main() -> ExitCode {
         ["login", "--token"] => login(),
         ["login", "--cookies", file] => {
             sign_in(&browser, |b| net::cookie_login(b, Path::new(file)))
+        }
+        ["help" | "-h" | "--help"] => {
+            let _ = writeln!(io::stdout(), "{USAGE}"); // a closed pipe is fine
+            Ok(())
         }
         ["logout"] => logout(false),
         ["logout", "--all"] => direct(debug, &browser)
