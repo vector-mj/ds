@@ -2,10 +2,10 @@
 //!
 //! Feed it only new RESPONSE text, never thinking or history. A block counts
 //! only when complete, outside code fences and tagged with the chat's code.
-// ponytail: unused outside tests until `ds agents` exists (Stage 4).
-#![cfg_attr(not(test), allow(dead_code))]
 
-#[derive(Debug, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Block {
     File {
         path: String,
@@ -65,6 +65,21 @@ impl Reader {
             state: State::Text,
             done: false,
         }
+    }
+
+    /// The file a block now being written belongs to.
+    pub fn creating(&self) -> Option<&str> {
+        match &self.state {
+            State::File { path, .. } | State::Edit { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    fn in_block(&self) -> bool {
+        matches!(
+            self.state,
+            State::File { .. } | State::Edit { .. } | State::Run { .. }
+        )
     }
 
     /// Takes the next piece of the reply; tags may be split across pieces.
@@ -209,6 +224,36 @@ impl Reader {
     }
 }
 
+/// A reply for showing: each block becomes one line.
+pub fn fold(text: &str, code: &str) -> String {
+    let mut reader = Reader::new(code);
+    let mut out = String::new();
+    let show = |items: Vec<Item>, out: &mut String| {
+        for item in items {
+            *out += &match item {
+                Item::Block(Block::File { path, content }) => {
+                    format!("▪ File {path} ({} lines)\n", content.lines().count())
+                }
+                Item::Block(Block::Edit { path, .. }) => format!("▪ Edit {path}\n"),
+                Item::Block(Block::Read { path }) => format!("▪ Read {path}\n"),
+                Item::Block(Block::Run { command }) => format!("▪ Run {command}\n"),
+                Item::Broken(why) => format!("⚠ {why}\n"),
+            };
+        }
+    };
+    for line in text.lines() {
+        let was = reader.in_block();
+        let items = reader.push(&format!("{line}\n"));
+        if !was && !reader.in_block() && items.is_empty() {
+            out += line;
+            out += "\n";
+        }
+        show(items, &mut out);
+    }
+    show(reader.finish(), &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +276,12 @@ mod tests {
     }
 
     const ALL: &str = "<ds-file-k3x9 path=\"a.txt\">\n```\nhi\n</ds-file-k3x9>\n<ds-edit-k3x9 path=\"b.rs\">\n<old-k3x9>\nlet a;\n</old-k3x9>\n<new-k3x9>\nlet b;\n</new-k3x9>\n</ds-edit-k3x9>\n<ds-read-k3x9 path=\"c.rs\"></ds-read-k3x9>\n<ds-run-k3x9>\ncargo test\n</ds-run-k3x9>";
+
+    #[test]
+    fn folding() {
+        let reply = "Done:\n<ds-file-k3x9 path=\"a\">\n1\n2\n</ds-file-k3x9>\nbye";
+        assert_eq!(fold(reply, "k3x9"), "Done:\n▪ File a (2 lines)\nbye\n");
+    }
 
     #[test]
     fn split_tags() {

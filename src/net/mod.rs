@@ -94,6 +94,7 @@ impl fmt::Display for Error {
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Ready { message_id: i64 },
+    Searching,
     Think(String),
     Text(String),
     Title(String),
@@ -174,8 +175,9 @@ impl Client {
         Ok(base64(&serde_json::to_vec(&header).expect("plain strings")))
     }
 
-    /// Sends once. Never retries: that is the user's call.
-    pub fn send_message(&self, m: Message, on: &mut dyn FnMut(Event)) -> Result<(), Error> {
+    /// Sends once. Never retries: that is the user's call. When `on` returns
+    /// false the reply is left unread and the connection closed.
+    pub fn send_message(&self, m: Message, on: &mut dyn FnMut(Event) -> bool) -> Result<(), Error> {
         let ep = endpoints::COMPLETION;
         let pow = self.check_pow()?;
         let body = serde_json::to_value(types::Completion {

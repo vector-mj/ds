@@ -1,0 +1,878 @@
+//! The background process: talks to DeepSeek and keeps chats working while
+//! the screen is closed. One connection per request, one JSON line each way.
+// ponytail: the screen polls; push updates if that ever costs too much.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use interprocess::local_socket::{ListenerOptions, Name, Stream, prelude::*};
+use serde::{Deserialize, Serialize};
+
+use crate::blocks::{Block, Item, Reader};
+use crate::net::{Client, Event, Message, Session};
+use crate::{context, store};
+
+/// Chats working at once.
+const MAX_WORKING: usize = 3;
+const IDLE_EXIT: Duration = Duration::from_secs(600);
+
+const RULES: &str = include_str!("prompt.txt");
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum Who {
+    You,
+    Reply,
+    Note,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Msg {
+    pub who: Who,
+    pub text: String,
+    pub think: String,
+}
+
+/// Something a reply asked for, waiting for the user.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Action {
+    pub id: u64,
+    pub block: Block,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Work {
+    pub step: String,
+    /// seconds since 1970
+    pub since: u64,
+    run: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct Chat {
+    pub id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub updated: f64,
+    /// Marks this chat's blocks.
+    pub code: String,
+    /// Where `ds agents` ran when the chat was first used here.
+    pub dir: Option<PathBuf>,
+    /// The reply the next message follows.
+    parent: Option<i64>,
+    /// The system prompt has reached DeepSeek.
+    prompted: bool,
+    /// Started by ds, so it can be continued without the history call.
+    pub ours: bool,
+    pub messages: Vec<Msg>,
+    pub actions: Vec<Action>,
+    #[serde(default)]
+    pub work: Option<Work>,
+    /// A block came cut off or broken: offer to ask again.
+    pub broken: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Row {
+    pub id: String,
+    pub title: String,
+    pub pinned: bool,
+    pub needs_input: bool,
+    pub working: Option<Work>,
+    pub summary: String,
+    pub updated: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Request {
+    State {
+        open: Option<String>,
+    },
+    Refresh,
+    Send {
+        chat: Option<String>,
+        prompt: String,
+        shown: String,
+        dir: PathBuf,
+        think: bool,
+        search: bool,
+    },
+    Stop {
+        chat: String,
+    },
+    Pin {
+        chat: String,
+    },
+    Resolve {
+        chat: String,
+        id: u64,
+        note: String,
+    },
+    ResendSystem {
+        chat: String,
+    },
+    Quit,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default)]
+pub struct Reply {
+    pub rows: Vec<Row>,
+    pub open: Option<Chat>,
+    pub error: Option<String>,
+    /// The chat a `Send` went to.
+    pub sent: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    key: String,
+    request: Request,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Unpredictable enough for a pipe name, a key and block codes: std seeds
+/// each `RandomState` from the operating system.
+fn random() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+fn code() -> String {
+    let mut n = random();
+    (0..4)
+        .map(|_| {
+            let c = char::from_digit((n % 36) as u32, 36).unwrap_or('0');
+            n /= 36;
+            c
+        })
+        .collect()
+}
+
+/// DeepSeek text is data: no control sequences are kept.
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
+}
+
+struct Job {
+    chat: String,
+    run: u64,
+    parent: Option<i64>,
+    prompt: String,
+    think: bool,
+    search: bool,
+    with_system: bool,
+}
+
+#[derive(Default)]
+struct State {
+    chats: Vec<Chat>,
+    next: u64,
+}
+
+impl State {
+    fn chat(&mut self, id: &str) -> Result<&mut Chat, String> {
+        self.chats
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| "no such chat".into())
+    }
+
+    fn working(&self) -> usize {
+        self.chats.iter().filter(|c| c.work.is_some()).count()
+    }
+
+    fn can_send(&mut self, id: Option<&str>) -> Result<(), String> {
+        if self.working() >= MAX_WORKING {
+            return Err(format!(
+                "{MAX_WORKING} chats are already working, wait for one"
+            ));
+        }
+        let Some(id) = id else { return Ok(()) };
+        let chat = self.chat(id)?;
+        if chat.work.is_some() {
+            return Err("this chat is still working, one message at a time".into());
+        }
+        if !chat.ours {
+            return Err(
+                "ds cannot continue this chat yet: the history call is not recorded".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Records the message and returns what to send.
+    fn begin(
+        &mut self,
+        id: &str,
+        body: &str,
+        shown: &str,
+        think: bool,
+        search: bool,
+    ) -> Result<Job, String> {
+        self.can_send(Some(id))?;
+        self.next += 1;
+        let run = self.next;
+        let system = store::system_prompt();
+        let chat = self.chat(id)?;
+        let with_system = !chat.prompted;
+        let mut prompt = String::new();
+        if with_system {
+            if let Some(system) = system {
+                prompt += &system;
+                prompt += "\n\n";
+            }
+            let (os, shell) = if cfg!(windows) {
+                ("Windows", "PowerShell")
+            } else {
+                ("Linux", "sh")
+            };
+            prompt += &RULES
+                .replace("CODE", &chat.code)
+                .replace("{os}", os)
+                .replace("{shell}", shell);
+            prompt += "\n";
+        }
+        prompt += body;
+        if !with_system {
+            prompt += &format!(
+                "\n\n[Reminder: ds-{} blocks first, summary of 3 lines at most, one command, last.]",
+                chat.code
+            );
+        }
+        if prompt.len() > context::LIMIT {
+            return Err(format!(
+                "too large: one message holds {} characters",
+                context::LIMIT
+            ));
+        }
+        chat.messages.push(Msg {
+            who: Who::You,
+            text: shown.into(),
+            think: String::new(),
+        });
+        chat.work = Some(Work {
+            step: "Thinking…".into(),
+            since: now(),
+            run,
+        });
+        chat.updated = now() as f64;
+        chat.broken = false;
+        Ok(Job {
+            chat: id.into(),
+            run,
+            parent: chat.parent,
+            prompt,
+            think,
+            search,
+            with_system,
+        })
+    }
+
+    /// The chat, if this run is still the one the user is waiting for.
+    fn running(&mut self, job: &Job) -> Option<&mut Chat> {
+        let chat = self.chats.iter_mut().find(|c| c.id == job.chat)?;
+        (chat.work.as_ref()?.run == job.run).then_some(chat)
+    }
+
+    /// Takes one event; false stops the reply.
+    fn event(&mut self, job: &Job, reader: &mut Reader, event: Event) -> bool {
+        let mut next = self.next;
+        let Some(chat) = self.running(job) else {
+            return false;
+        };
+        let (mut step, mut go) = (None, true);
+        match event {
+            Event::Ready { message_id } => {
+                chat.parent = Some(message_id);
+                chat.prompted |= job.with_system;
+                chat.messages.push(Msg {
+                    who: Who::Reply,
+                    text: String::new(),
+                    think: String::new(),
+                });
+            }
+            Event::Searching => step = Some("Searching…".to_string()),
+            Event::Title(title) => chat.title = clean(&title),
+            Event::Think(text) => {
+                if let Some(m) = chat.messages.last_mut().filter(|m| m.who == Who::Reply) {
+                    m.think += &clean(&text);
+                }
+                step = Some("Thinking…".into());
+            }
+            Event::Text(text) => {
+                if let Some(m) = chat.messages.last_mut().filter(|m| m.who == Who::Reply) {
+                    m.text += &clean(&text);
+                }
+                // blocks are read from the text as sent, so prompts show it all
+                for item in reader.push(&text) {
+                    go &= !matches!(item, Item::Block(Block::Run { .. }));
+                    add(chat, &mut next, item);
+                }
+                step = Some(match reader.creating() {
+                    Some(path) => format!("Creating {}…", clean(path)),
+                    None => "Writing…".into(),
+                });
+            }
+        }
+        if let (Some(step), Some(work)) = (step, chat.work.as_mut()) {
+            work.step = step;
+        }
+        self.next = next;
+        go
+    }
+
+    fn done(&mut self, job: &Job, reader: &mut Reader, error: Option<String>) {
+        let mut next = self.next;
+        let Some(chat) = self.running(job) else {
+            return;
+        };
+        for item in reader.finish() {
+            add(chat, &mut next, item);
+        }
+        if let Some(error) = error {
+            note(chat, format!("{error}\nNothing is sent again by itself."));
+        }
+        chat.work = None;
+        chat.updated = now() as f64;
+        self.next = next;
+    }
+
+    fn stop(&mut self, id: &str) -> Result<(), String> {
+        let chat = self.chat(id)?;
+        if chat.work.take().is_some() {
+            note(
+                chat,
+                "Stopped here. DeepSeek may still finish the reply on the website.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Adds web chats and refreshes the titles of known ones.
+    fn merge(&mut self, sessions: Vec<Session>) {
+        for s in sessions {
+            let title = clean(s.title.as_deref().unwrap_or("Untitled"));
+            match self.chats.iter_mut().find(|c| c.id == s.id) {
+                Some(chat) => {
+                    chat.title = title;
+                    chat.updated = chat.updated.max(s.updated_at);
+                }
+                None => self.chats.push(Chat {
+                    id: s.id,
+                    title,
+                    pinned: s.pinned,
+                    updated: s.updated_at,
+                    code: code(),
+                    ..Chat::default()
+                }),
+            }
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut rows: Vec<Row> = self
+            .chats
+            .iter()
+            .map(|c| {
+                let waiting = c.actions.first().map(|a| match &a.block {
+                    Block::Run { command } => format!("Run {command}?"),
+                    Block::Read { path } => format!("Send {path}?"),
+                    Block::File { path, .. } => format!("Create {path}?"),
+                    Block::Edit { path, .. } => format!("Edit {path}?"),
+                });
+                let last = c.messages.iter().rev().find(|m| m.who != Who::You);
+                let summary = match (&c.work, &waiting) {
+                    (Some(work), _) => work.step.clone(),
+                    (None, Some(question)) => question.clone(),
+                    (None, None) => last
+                        .and_then(|m| {
+                            crate::blocks::fold(&m.text, &c.code)
+                                .lines()
+                                .find(|l| !l.is_empty())
+                                .map(String::from)
+                        })
+                        .unwrap_or_default(),
+                };
+                Row {
+                    id: c.id.clone(),
+                    title: c.title.clone(),
+                    pinned: c.pinned,
+                    needs_input: c.work.is_none() && waiting.is_some(),
+                    working: c.work.clone(),
+                    summary: clean(&summary).chars().take(200).collect(),
+                    updated: c.updated,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+        rows
+    }
+
+    /// Only what ds cannot fetch again is kept.
+    fn save(&self, path: &Path) {
+        let keep: Vec<&Chat> = self.chats.iter().filter(|c| c.ours || c.pinned).collect();
+        if let Ok(json) = serde_json::to_vec(&keep) {
+            // losing this file loses local state only, never a user's file
+            let _ = store::write_private(path, &json);
+        }
+    }
+
+    fn load(path: &Path) -> Self {
+        let mut chats: Vec<Chat> = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        chats.iter_mut().for_each(|c| c.work = None);
+        let next = chats
+            .iter()
+            .flat_map(|c| &c.actions)
+            .map(|a| a.id)
+            .max()
+            .unwrap_or(0);
+        State { chats, next }
+    }
+}
+
+fn note(chat: &mut Chat, text: String) {
+    chat.messages.push(Msg {
+        who: Who::Note,
+        text,
+        think: String::new(),
+    });
+}
+
+fn add(chat: &mut Chat, next: &mut u64, item: Item) {
+    match item {
+        Item::Block(block) => {
+            *next += 1;
+            chat.actions.push(Action { id: *next, block });
+        }
+        Item::Broken(why) => {
+            chat.broken = true;
+            note(
+                chat,
+                format!(
+                    "{}: nothing was done. Press a to ask for it again.",
+                    clean(&why)
+                ),
+            );
+        }
+    }
+}
+
+struct Server {
+    state: Mutex<State>,
+    client: Client,
+    file: PathBuf,
+    used: Mutex<Instant>,
+}
+
+impl Server {
+    fn save(&self) {
+        self.state.lock().unwrap().save(&self.file);
+    }
+
+    fn handle(self: &Arc<Self>, request: Request) -> Reply {
+        let mut reply = Reply::default();
+        let open = match &request {
+            Request::State { open } => open.clone(),
+            _ => None,
+        };
+        let result: Result<(), String> = match request {
+            Request::State { .. } => Ok(()),
+            Request::Refresh => {
+                self.client
+                    .list_sessions()
+                    .map_err(|e| e.to_string())
+                    .map(|sessions| {
+                        self.state.lock().unwrap().merge(sessions);
+                    })
+            }
+            Request::Send {
+                chat,
+                prompt,
+                shown,
+                dir,
+                think,
+                search,
+            } => self
+                .send(chat, &prompt, &shown, dir, think, search)
+                .map(|id| reply.sent = Some(id)),
+            Request::Stop { chat } => self.state.lock().unwrap().stop(&chat),
+            Request::Pin { chat } => self
+                .state
+                .lock()
+                .unwrap()
+                .chat(&chat)
+                .map(|c| c.pinned = !c.pinned),
+            Request::Resolve {
+                chat,
+                id,
+                note: text,
+            } => self.state.lock().unwrap().chat(&chat).map(|c| {
+                c.actions.retain(|a| a.id != id);
+                note(c, text);
+            }),
+            Request::ResendSystem { chat } => self
+                .state
+                .lock()
+                .unwrap()
+                .chat(&chat)
+                .map(|c| c.prompted = false),
+            Request::Quit => Ok(()),
+        };
+        reply.error = result.err();
+        let mut state = self.state.lock().unwrap();
+        reply.open = open.and_then(|id| state.chat(&id).ok().cloned());
+        reply.rows = state.rows();
+        reply
+    }
+
+    fn send(
+        self: &Arc<Self>,
+        chat: Option<String>,
+        prompt: &str,
+        shown: &str,
+        dir: PathBuf,
+        think: bool,
+        search: bool,
+    ) -> Result<String, String> {
+        let id = match chat {
+            Some(id) => id,
+            None => {
+                self.state.lock().unwrap().can_send(None)?;
+                let id = self.client.create_session().map_err(|e| e.to_string())?;
+                self.state.lock().unwrap().chats.push(Chat {
+                    id: id.clone(),
+                    title: shown
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(60)
+                        .collect(),
+                    code: code(),
+                    ours: true,
+                    ..Chat::default()
+                });
+                id
+            }
+        };
+        let job = {
+            let mut state = self.state.lock().unwrap();
+            let job = state.begin(&id, prompt, shown, think, search)?;
+            state.chat(&id)?.dir.get_or_insert(dir);
+            job
+        };
+        self.save();
+        let server = self.clone();
+        std::thread::spawn(move || server.work(job));
+        Ok(id)
+    }
+
+    fn work(&self, job: Job) {
+        let code = self
+            .state
+            .lock()
+            .unwrap()
+            .chat(&job.chat)
+            .map(|c| c.code.clone())
+            .unwrap_or_default();
+        let mut reader = Reader::new(&code);
+        let message = Message {
+            chat: &job.chat,
+            parent: job.parent,
+            prompt: &job.prompt,
+            think: job.think,
+            search: job.search,
+        };
+        let result = self.client.send_message(message, &mut |event| {
+            self.state.lock().unwrap().event(&job, &mut reader, event)
+        });
+        self.state
+            .lock()
+            .unwrap()
+            .done(&job, &mut reader, result.err().map(|e| e.to_string()));
+        self.save();
+    }
+}
+
+/// Where the background process listens, and the key that proves a caller can
+/// read this user's folder.
+struct Endpoint {
+    address: String,
+    key: String,
+}
+
+impl Endpoint {
+    fn path() -> io::Result<PathBuf> {
+        Ok(store::dir()?.join("daemon"))
+    }
+
+    fn new() -> io::Result<Self> {
+        let address = if cfg!(windows) {
+            format!("ds-{:016x}", random())
+        } else {
+            // in the 700 folder, so only this user can reach it
+            store::dir()?.join("ds.sock").display().to_string()
+        };
+        Ok(Endpoint {
+            address,
+            key: format!("{:016x}{:016x}", random(), random()),
+        })
+    }
+
+    fn read() -> io::Result<Self> {
+        let text = std::fs::read_to_string(Self::path()?)?;
+        let (address, key) = text
+            .split_once('\n')
+            .ok_or_else(|| io::Error::other("bad endpoint file"))?;
+        Ok(Endpoint {
+            address: address.into(),
+            key: key.trim().into(),
+        })
+    }
+
+    fn name(&self) -> io::Result<Name<'_>> {
+        #[cfg(windows)]
+        return self
+            .address
+            .as_str()
+            .to_ns_name::<interprocess::local_socket::GenericNamespaced>();
+        #[cfg(not(windows))]
+        self.address
+            .as_str()
+            .to_fs_name::<interprocess::local_socket::GenericFilePath>()
+    }
+}
+
+/// One request to a running background process.
+pub fn call(request: Request) -> io::Result<Reply> {
+    let endpoint = Endpoint::read()?;
+    let mut stream = BufReader::new(Stream::connect(endpoint.name()?)?);
+    let mut line = serde_json::to_vec(&Envelope {
+        key: endpoint.key,
+        request,
+    })?;
+    line.push(b'\n');
+    stream.get_mut().write_all(&line)?;
+    let mut answer = String::new();
+    stream.read_line(&mut answer)?;
+    Ok(serde_json::from_str(&answer)?)
+}
+
+/// Starts the background process if none answers.
+pub fn ensure(debug: bool) -> Result<(), String> {
+    if call(Request::State { open: None }).is_ok() {
+        return Ok(());
+    }
+    let mut command =
+        std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    command.arg("__daemon");
+    if debug {
+        command.arg("--debug");
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // it must outlive this terminal's Ctrl+C and closing
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0000_0008 | 0x0000_0200);
+    command
+        .spawn()
+        .map_err(|e| format!("could not start the background process: {e}"))?;
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(100));
+        if call(Request::State { open: None }).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("the background process did not start".into())
+}
+
+/// The background process itself. Returns when idle or told to quit.
+pub fn serve(client: Client) -> io::Result<()> {
+    if call(Request::State { open: None }).is_ok() {
+        return Ok(()); // another one already answers
+    }
+    let endpoint = Endpoint::new()?;
+    #[cfg(unix)]
+    match std::fs::remove_file(&endpoint.address) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {} // a socket left by one that crashed
+    }
+    let listener = ListenerOptions::new()
+        .name(endpoint.name()?)
+        .create_sync()?;
+    store::write_private(
+        &Endpoint::path()?,
+        format!("{}\n{}", endpoint.address, endpoint.key).as_bytes(),
+    )?;
+    let file = store::dir()?.join("chats.json");
+    let server = Arc::new(Server {
+        state: Mutex::new(State::load(&file)),
+        client,
+        file,
+        used: Mutex::new(Instant::now()),
+    });
+    let watched = server.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let idle = watched.used.lock().unwrap().elapsed() > IDLE_EXIT;
+            if idle && watched.state.lock().unwrap().working() == 0 {
+                watched.save();
+                std::process::exit(0);
+            }
+        }
+    });
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let server = server.clone();
+        let key = endpoint.key.clone();
+        std::thread::spawn(move || {
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            if (&mut stream).take(16 << 20).read_line(&mut line).is_err() {
+                return;
+            }
+            let Ok(envelope) = serde_json::from_str::<Envelope>(&line) else {
+                return;
+            };
+            if envelope.key != key {
+                return;
+            }
+            *server.used.lock().unwrap() = Instant::now();
+            let quit = matches!(envelope.request, Request::Quit);
+            let changes = !matches!(envelope.request, Request::State { .. } | Request::Refresh);
+            let reply = server.handle(envelope.request);
+            if changes {
+                server.save();
+            }
+            if let Ok(mut json) = serde_json::to_vec(&reply) {
+                json.push(b'\n');
+                let _ = stream.get_mut().write_all(&json);
+            }
+            if quit {
+                std::process::exit(0);
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        let chats = ["a", "b", "c", "d"].map(|id| Chat {
+            id: id.into(),
+            code: "k3x9".into(),
+            ours: true,
+            ..Chat::default()
+        });
+        State {
+            chats: chats.into(),
+            next: 0,
+        }
+    }
+
+    #[test]
+    fn limits() {
+        let mut s = state();
+        for id in ["a", "b", "c"] {
+            s.begin(id, "q", "q", false, false).unwrap();
+        }
+        assert!(
+            s.begin("d", "q", "q", false, false)
+                .err()
+                .unwrap()
+                .contains("already working")
+        );
+        s.stop("b").unwrap();
+        assert!(
+            s.begin("a", "q", "q", false, false)
+                .err()
+                .unwrap()
+                .contains("still working")
+        );
+        s.chat("d").unwrap().ours = false;
+        assert!(
+            s.begin("d", "q", "q", false, false)
+                .err()
+                .unwrap()
+                .contains("history")
+        );
+    }
+
+    #[test]
+    fn a_reply_with_a_command() {
+        let mut s = state();
+        let job = s
+            .begin("a", "list files", "list files", false, false)
+            .unwrap();
+        assert!(job.prompt.contains("<ds-run-k3x9>") && job.prompt.ends_with("list files"));
+        let mut reader = Reader::new("k3x9");
+        assert!(s.event(&job, &mut reader, Event::Ready { message_id: 2 }));
+        assert!(s.event(
+            &job,
+            &mut reader,
+            Event::Text("<ds-run-k3x9>\nls\x1b\n".into())
+        ));
+        assert!(
+            !s.event(&job, &mut reader, Event::Text("</ds-run-k3x9>".into())),
+            "stops at the command"
+        );
+        s.done(&job, &mut reader, None);
+        let chat = s.chat("a").unwrap();
+        // the action keeps what was sent, the shown text is cleaned
+        assert_eq!(
+            chat.actions[0].block,
+            Block::Run {
+                command: "ls\x1b".into()
+            }
+        );
+        assert!(!chat.messages[1].text.contains('\x1b'));
+        assert!(
+            s.rows()
+                .iter()
+                .any(|r| r.needs_input && r.summary.starts_with("Run ls"))
+        );
+        let again = s.begin("a", "more", "more", false, false).unwrap();
+        assert!(again.prompt.starts_with("more\n\n[Reminder: ds-k3x9"));
+        assert_eq!(again.parent, Some(2));
+    }
+
+    #[test]
+    fn stopped_runs_are_ignored_and_cut_blocks_do_nothing() {
+        let mut s = state();
+        let old = s.begin("a", "q", "q", false, false).unwrap();
+        s.stop("a").unwrap();
+        let mut reader = Reader::new("k3x9");
+        assert!(!s.event(&old, &mut reader, Event::Text("late".into())));
+        let job = s.begin("a", "q", "q", false, false).unwrap();
+        s.event(&job, &mut reader, Event::Ready { message_id: 4 });
+        s.event(
+            &job,
+            &mut reader,
+            Event::Text("<ds-run-k3x9>\nrm x\n".into()),
+        );
+        s.done(&job, &mut reader, Some("network".into()));
+        let chat = s.chat("a").unwrap();
+        assert!(chat.actions.is_empty() && chat.broken && chat.work.is_none());
+    }
+}

@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `~/.config/ds` (mode 700), or `%APPDATA%\ds` on Windows.
 pub fn dir() -> io::Result<PathBuf> {
@@ -23,9 +23,14 @@ pub fn dir() -> io::Result<PathBuf> {
 }
 
 pub fn save_token(token: &str) -> io::Result<()> {
-    let path = dir()?.join("token");
+    write_private(&dir()?.join("token"), token.as_bytes())
+}
+
+/// Writes a file only this user can read, by temp file and rename.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     // start fresh, so an old file cannot keep looser permissions
-    match fs::remove_file(&path) {
+    match fs::remove_file(&temp) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
@@ -33,7 +38,8 @@ pub fn save_token(token: &str) -> io::Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(token.as_bytes())
+    options.open(&temp)?.write_all(bytes)?;
+    fs::rename(temp, path)
 }
 
 pub fn token() -> Option<String> {

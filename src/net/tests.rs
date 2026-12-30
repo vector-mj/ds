@@ -80,6 +80,7 @@ fn sends_a_message_with_proof_of_work() {
             if let Event::Text(t) = e {
                 text += &t;
             }
+            true
         })
         .unwrap();
     assert_eq!(text, "Hello there.");

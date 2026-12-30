@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use super::{Error, Event};
 
+type On<'a> = dyn FnMut(Event) -> bool + 'a;
+
 const EP: &str = super::endpoints::COMPLETION;
 
 #[derive(Default)]
@@ -18,6 +20,8 @@ struct Parser {
     seen: HashSet<u64>,
     thinking: bool,
     finished: bool,
+    /// the caller wants no more
+    stopped: bool,
 }
 
 fn changed(field: &str) -> Error {
@@ -28,15 +32,22 @@ fn changed(field: &str) -> Error {
 }
 
 impl Parser {
-    fn text(&self, text: &str, on: &mut dyn FnMut(Event)) {
-        on(if self.thinking {
+    fn emit(&mut self, event: Event, on: &mut On) {
+        if !self.stopped {
+            self.stopped = !on(event);
+        }
+    }
+
+    fn text(&mut self, text: &str, on: &mut On) {
+        let event = if self.thinking {
             Event::Think(text.into())
         } else {
             Event::Text(text.into())
-        });
+        };
+        self.emit(event, on);
     }
 
-    fn fragments(&mut self, list: &Value, on: &mut dyn FnMut(Event)) -> Result<(), Error> {
+    fn fragments(&mut self, list: &Value, on: &mut On) -> Result<(), Error> {
         for f in list.as_array().ok_or_else(|| changed("fragments"))? {
             let id = f["id"].as_u64().ok_or_else(|| changed("fragments.id"))?;
             let kind = f["type"]
@@ -44,6 +55,10 @@ impl Parser {
                 .ok_or_else(|| changed("fragments.type"))?;
             if self.seen.insert(id) {
                 self.thinking = kind != "RESPONSE";
+                // not in the recording: assumed from the name
+                if kind.contains("SEARCH") {
+                    self.emit(Event::Searching, on);
+                }
                 // other fragment types (search results) may carry no text
                 match f["content"].as_str() {
                     Some(c) => self.text(c, on),
@@ -57,7 +72,7 @@ impl Parser {
         Ok(())
     }
 
-    fn line(&mut self, line: &str, on: &mut dyn FnMut(Event)) -> Result<(), Error> {
+    fn line(&mut self, line: &str, on: &mut On) -> Result<(), Error> {
         if let Some(name) = line.strip_prefix("event:") {
             self.event = name.trim().into();
             return Ok(());
@@ -72,14 +87,14 @@ impl Parser {
                 let id = data["response_message_id"]
                     .as_i64()
                     .ok_or_else(|| changed("response_message_id"))?;
-                on(Event::Ready { message_id: id });
+                self.emit(Event::Ready { message_id: id }, on);
                 return Ok(());
             }
             "title" => {
                 let title = data["content"]
                     .as_str()
                     .ok_or_else(|| changed("title.content"))?;
-                on(Event::Title(title.into()));
+                self.emit(Event::Title(title.into()), on);
                 return Ok(());
             }
             _ => return Ok(()),
@@ -105,8 +120,9 @@ impl Parser {
     }
 }
 
-/// Reads one reply to its end. A reply that stops early is an error.
-pub fn read(reply: impl BufRead, on: &mut dyn FnMut(Event)) -> Result<(), Error> {
+/// Reads one reply to its end, or until `on` says stop. A reply that ends
+/// early on its own is an error.
+pub fn read(reply: impl BufRead, on: &mut On) -> Result<(), Error> {
     let mut parser = Parser::default();
     for line in reply.lines() {
         let line = line.map_err(|e| Error::Network {
@@ -114,6 +130,9 @@ pub fn read(reply: impl BufRead, on: &mut dyn FnMut(Event)) -> Result<(), Error>
             message: e.to_string(),
         })?;
         parser.line(&line, on)?;
+        if parser.stopped {
+            return Ok(());
+        }
     }
     if parser.finished {
         Ok(())
@@ -133,10 +152,13 @@ mod tests {
 
     fn run(sse: &str) -> (Result<(), Error>, String, String, Vec<Event>) {
         let (mut think, mut text, mut rest) = (String::new(), String::new(), Vec::new());
-        let result = read(sse.as_bytes(), &mut |e| match e {
-            Event::Think(t) => think += &t,
-            Event::Text(t) => text += &t,
-            other => rest.push(other),
+        let result = read(sse.as_bytes(), &mut |e| {
+            match e {
+                Event::Think(t) => think += &t,
+                Event::Text(t) => text += &t,
+                other => rest.push(other),
+            }
+            true
         });
         (result, think, text, rest)
     }
@@ -154,6 +176,17 @@ mod tests {
                 Event::Title("Greeting".into())
             ]
         );
+    }
+
+    #[test]
+    fn stops_when_told() {
+        let mut seen = 0;
+        read(SSE.as_bytes(), &mut |_| {
+            seen += 1;
+            seen < 2
+        })
+        .unwrap();
+        assert_eq!(seen, 2);
     }
 
     #[test]

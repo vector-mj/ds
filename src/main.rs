@@ -1,7 +1,10 @@
+mod actions;
 mod blocks;
 mod context;
+mod daemon;
 mod net;
 mod store;
+mod ui;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,8 +16,9 @@ use crossterm::terminal;
 use net::{Client, Event, Message};
 
 const USAGE: &str = "usage: ds [-f PATH]... \"question\"   (also reads piped text)
+       ds agents
        ds login --token | ds doctor [--send]
-       --debug logs each call. `ds agents` is not built yet.";
+       --debug logs each call.";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -25,7 +29,9 @@ fn main() -> ExitCode {
         ["login", "--token"] => login(),
         ["doctor"] => doctor(debug, false),
         ["doctor", "--send"] => doctor(debug, true),
-        ["login" | "logout" | "doctor" | "agents", ..] => Err(USAGE.to_string()),
+        ["agents"] => client(debug).and_then(|_| ui::run(debug)),
+        ["__daemon"] => client(debug).and_then(|c| daemon::serve(c).map_err(|e| e.to_string())),
+        ["login" | "logout" | "doctor" | "agents" | "__daemon", ..] => Err(USAGE.to_string()),
         _ => ask(debug, &words),
     };
     match result {
@@ -148,6 +154,7 @@ fn ask(debug: bool, words: &[&str]) -> Result<(), String> {
             // a closed pipe must not crash; the reply is simply not shown
             let _ = out.write_all(t.as_bytes()).and_then(|()| out.flush());
         }
+        true
     });
     if !at_line_start {
         let _ = writeln!(out);
@@ -238,6 +245,7 @@ fn doctor(debug: bool, send: bool) -> Result<(), String> {
             if let Event::Text(t) = e {
                 reply += &t;
             }
+            true
         })
         .map_err(|e| e.to_string())?;
     let shown: String = reply

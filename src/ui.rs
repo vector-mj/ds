@@ -1,0 +1,1200 @@
+//! The `ds agents` screen. It shows what the background process holds and is
+//! the only place where anything a reply asks for gets approved.
+
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
+use crossterm::execute;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block as Frame_, Borders, Clear, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
+
+use crate::actions::{self, Change, Running, visible};
+use crate::blocks::{self, Block};
+use crate::daemon::{self, Action, Chat, Reply, Request, Row, Who};
+use crate::{context, store};
+
+const SPINNER: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
+/// Longer messages are folded until Ctrl+O.
+const FOLD: usize = 20;
+/// Keys pressed sooner than this after a question appears are not answers to it.
+const SETTLE: Duration = Duration::from_millis(400);
+
+const HELP: &str = "↑↓ move   Enter/→ open   ← back (empty box)   Esc close
+Space peek and reply   Alt+1..9 jump   Ctrl+T pin   Ctrl+F find
+Ctrl+X stop   Ctrl+O expand   Shift+Tab auto mode   Ctrl+C stop command / quit
+Type in the list and press Enter to start a chat.
+@path attaches a file or folder (Tab completes).
+In a chat, Tab on an empty box picks a code block: s saves it, r runs it.
+a asks again for a broken block.
+/system   /system resend   /think   /search";
+
+/// A question waiting for `y`.
+enum Ask {
+    Change(Option<u64>, Change),
+    Read(u64, String),
+    Run(Option<u64>, String),
+    SendResults,
+}
+
+struct App {
+    rows: Vec<Row>,
+    open: Option<Chat>,
+    view: Option<String>,
+    selected: usize,
+    input: String,
+    pastes: Vec<(String, String)>,
+    peek: bool,
+    find: Option<String>,
+    help: bool,
+    expanded: bool,
+    auto: bool,
+    think: bool,
+    search: bool,
+    scroll: usize,
+    dir: PathBuf,
+    status: String,
+    ask: Option<(Ask, Instant)>,
+    /// What ran or was read, to send back once the user agrees.
+    results: Vec<String>,
+    running: Option<(Option<u64>, String, Running)>,
+    picked: Option<usize>,
+    /// Typing a file name for a picked code block.
+    saving: Option<String>,
+    /// The attachments last listed; Enter again sends them.
+    listed: String,
+    tick: usize,
+    quit: bool,
+}
+
+pub fn run(debug: bool) -> Result<(), String> {
+    // no terminal, no approvals: so no screen
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("`ds agents` needs a terminal".into());
+    }
+    daemon::ensure(debug)?;
+    let mut app = App {
+        rows: Vec::new(),
+        open: None,
+        view: None,
+        selected: 0,
+        input: String::new(),
+        pastes: Vec::new(),
+        peek: false,
+        find: None,
+        help: false,
+        expanded: false,
+        auto: false,
+        think: false,
+        search: false,
+        scroll: 0,
+        dir: std::env::current_dir().map_err(|e| e.to_string())?,
+        status: String::new(),
+        ask: None,
+        results: Vec::new(),
+        running: None,
+        picked: None,
+        saving: None,
+        listed: String::new(),
+        tick: 0,
+        quit: false,
+    };
+    // fetching the web list must not delay the first screen
+    let refresh = std::thread::spawn(|| daemon::call(Request::Refresh));
+    let mut terminal = start_terminal();
+    let result = app.main_loop(&mut terminal, debug, refresh);
+    stop_terminal();
+    if let Some((_, _, mut command)) = app.running.take() {
+        command.kill();
+    }
+    result
+}
+
+fn start_terminal() -> DefaultTerminal {
+    let terminal = ratatui::init(); // restores itself after a panic
+    let _ = execute!(io::stdout(), EnableBracketedPaste);
+    terminal
+}
+
+fn stop_terminal() {
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+}
+
+impl App {
+    fn main_loop(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        debug: bool,
+        refresh: std::thread::JoinHandle<io::Result<Reply>>,
+    ) -> Result<(), String> {
+        let mut refresh = Some(refresh);
+        let mut polled = Instant::now() - Duration::from_secs(1);
+        while !self.quit {
+            if refresh.as_ref().is_some_and(|r| r.is_finished()) {
+                match refresh.take().and_then(|r| r.join().ok()) {
+                    Some(Ok(reply)) => self.status = reply.error.unwrap_or_default(),
+                    _ => self.status = "could not fetch the chat list".into(),
+                }
+            }
+            if polled.elapsed() >= Duration::from_millis(150) {
+                polled = Instant::now();
+                self.tick += 1;
+                if self
+                    .request(Request::State {
+                        open: self.view.clone(),
+                    })
+                    .is_none()
+                {
+                    daemon::ensure(debug)?;
+                }
+                self.poll_command();
+                self.next_question();
+            }
+            terminal.draw(|f| self.draw(f)).map_err(|e| e.to_string())?;
+            if event::poll(Duration::from_millis(100)).map_err(|e| e.to_string())? {
+                match event::read().map_err(|e| e.to_string())? {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        if self.key(key) {
+                            self.edit_system(terminal);
+                        }
+                    }
+                    Event::Paste(text) => self.paste(&text),
+                    _ => {}
+                }
+                polled = Instant::now() - Duration::from_secs(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a request and takes over the state that comes back.
+    fn request(&mut self, request: Request) -> Option<Reply> {
+        let is_state = matches!(request, Request::State { .. });
+        let mut reply = daemon::call(request).ok()?;
+        self.rows = std::mem::take(&mut reply.rows);
+        if is_state {
+            self.open = reply.open.take();
+        }
+        if let Some(error) = &reply.error {
+            self.status = visible(error);
+        }
+        Some(reply)
+    }
+
+    fn resolve(&mut self, id: u64, note: String) {
+        if let Some(chat) = self.view.clone() {
+            self.request(Request::Resolve {
+                chat: chat.clone(),
+                id,
+                note,
+            });
+            self.request(Request::State { open: Some(chat) });
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        let chat = self.open.as_ref().and_then(|c| c.dir.clone());
+        chat.unwrap_or_else(|| self.dir.clone())
+    }
+
+    /// Rows in the order shown: pinned, needs input, working, completed.
+    fn ordered(&self) -> Vec<(&'static str, &Row)> {
+        let find = self.find.as_deref().unwrap_or_default().to_lowercase();
+        let groups = ["Pinned", "Needs input", "Working", "Completed"];
+        let group = |r: &Row| match (r.pinned, r.needs_input, r.working.is_some()) {
+            (true, ..) => 0,
+            (_, true, _) => 1,
+            (_, _, true) => 2,
+            _ => 3,
+        };
+        let mut rows: Vec<&Row> = self
+            .rows
+            .iter()
+            .filter(|r| r.title.to_lowercase().contains(&find))
+            .collect();
+        rows.sort_by_key(|r| group(r));
+        rows.into_iter().map(|r| (groups[group(r)], r)).collect()
+    }
+
+    fn selected_id(&self) -> Option<String> {
+        self.ordered().get(self.selected).map(|(_, r)| r.id.clone())
+    }
+
+    fn open_chat(&mut self, id: Option<String>) {
+        self.view = id;
+        self.open = None;
+        self.peek = false;
+        self.ask = None;
+        self.results.clear();
+        self.picked = None;
+        self.scroll = 0;
+    }
+
+    /// Puts the next pending action of the open chat in front of the user.
+    fn next_question(&mut self) {
+        if self.ask.is_some()
+            || self.running.is_some()
+            || !self.input.is_empty()
+            || self.saving.is_some()
+        {
+            return;
+        }
+        let Some(chat) = self
+            .open
+            .as_ref()
+            .filter(|c| c.work.is_none() && self.view.as_ref() == Some(&c.id))
+        else {
+            return;
+        };
+        let Some(Action { id, block }) = chat.actions.first().cloned() else {
+            if !self.results.is_empty() {
+                self.ask = Some((Ask::SendResults, Instant::now()));
+            }
+            return;
+        };
+        let ask = match &block {
+            Block::Run { command } => Ask::Run(Some(id), command.clone()),
+            Block::Read { path } => Ask::Read(id, path.clone()),
+            Block::File { .. } | Block::Edit { .. } => match actions::plan(&self.root(), &block) {
+                Ok(change) if change.needs_ask(self.auto) => Ask::Change(Some(id), change),
+                Ok(change) => return self.write(Some(id), change),
+                Err(why) => {
+                    self.results
+                        .push(format!("That change could not be applied: {why}"));
+                    return self.resolve(id, visible(&why));
+                }
+            },
+        };
+        self.scroll = 0;
+        self.ask = Some((ask, Instant::now()));
+    }
+
+    fn write(&mut self, id: Option<u64>, change: Change) {
+        let note = match change.write(&self.root()) {
+            Ok(()) => change.summary(),
+            Err(why) => {
+                self.results
+                    .push(format!("That change could not be applied: {why}"));
+                why
+            }
+        };
+        match id {
+            Some(id) => self.resolve(id, visible(&note)),
+            None => self.status = visible(&note),
+        }
+    }
+
+    fn answer(&mut self, ask: Ask, yes: bool) {
+        match ask {
+            Ask::Change(id, change) => match (yes, id) {
+                (true, _) => self.write(id, change),
+                (false, Some(id)) => {
+                    self.resolve(id, format!("Declined: change to {}", change.path))
+                }
+                _ => {}
+            },
+            Ask::Read(id, path) => {
+                if !yes {
+                    return self.resolve(id, format!("Declined: sending {}", visible(&path)));
+                }
+                let read =
+                    actions::resolve(&self.root(), &path).and_then(|full| context::gather(&full));
+                match read {
+                    Ok((parts, _)) => {
+                        let size: usize = parts.iter().map(|p| p.text.len()).sum();
+                        let warn = if parts.iter().any(context::looks_secret) {
+                            ", may hold secrets"
+                        } else {
+                            ""
+                        };
+                        self.results
+                            .push(context::prompt(&parts, &format!("That is {path}.")));
+                        self.resolve(id, format!("Read {} ({size} bytes{warn})", visible(&path)));
+                    }
+                    Err(why) => {
+                        self.results.push(why.clone());
+                        self.resolve(id, visible(&why));
+                    }
+                }
+            }
+            Ask::Run(id, command) => {
+                if !yes {
+                    if let Some(id) = id {
+                        self.resolve(id, format!("Declined: {}", visible(&command)));
+                    }
+                    return;
+                }
+                match actions::start(&self.root(), &command) {
+                    Ok(running) => self.running = Some((id, command, running)),
+                    Err(why) => match id {
+                        Some(id) => self.resolve(id, why),
+                        None => self.status = why,
+                    },
+                }
+            }
+            Ask::SendResults => {
+                let body = std::mem::take(&mut self.results).join("\n\n");
+                if yes {
+                    let shown = format!("(sent {} lines of results)", body.lines().count());
+                    self.send_to(self.view.clone(), body, shown);
+                }
+            }
+        }
+    }
+
+    fn poll_command(&mut self) {
+        let Some((_, _, running)) = self.running.as_mut() else {
+            return;
+        };
+        let Some((output, status)) = running.poll() else {
+            return;
+        };
+        let (id, command, _) = self.running.take().expect("just checked");
+        let report = format!("Ran `{command}` ({status}):\n```\n{output}\n```");
+        let note = visible(&report);
+        self.results.push(report);
+        match id {
+            Some(id) => self.resolve(id, note),
+            None => self.status = format!("command ended: {status}"),
+        }
+    }
+
+    fn send_to(&mut self, chat: Option<String>, prompt: String, shown: String) -> bool {
+        let request = Request::Send {
+            chat,
+            prompt,
+            shown,
+            dir: self.dir.clone(),
+            think: self.think,
+            search: self.search,
+        };
+        match self.request(request) {
+            Some(Reply {
+                error: None, sent, ..
+            }) => {
+                if self.view.is_none() && !self.peek {
+                    self.open_chat(sent);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = text.lines().count();
+        if lines < 5 && text.len() < 500 {
+            self.input += &text;
+            return;
+        }
+        let tag = format!("[Pasted {lines} lines]");
+        self.input += &tag;
+        self.pastes.push((tag, text));
+    }
+
+    /// Enter on the message box. True asks for the editor.
+    fn submit(&mut self) -> bool {
+        let typed = self.input.trim().to_string();
+        match typed.as_str() {
+            "" => return false,
+            "/system" => {
+                self.input.clear();
+                return true;
+            }
+            "/system resend" => match self.view.clone() {
+                Some(chat) => {
+                    self.request(Request::ResendSystem { chat });
+                    self.status = "The system prompt goes with your next message.".into();
+                }
+                None => self.status = "Open a chat first.".into(),
+            },
+            "/think" => {
+                self.think = !self.think;
+                self.status = format!("thinking {}", if self.think { "on" } else { "off" });
+            }
+            "/search" => {
+                self.search = !self.search;
+                self.status = format!("search {}", if self.search { "on" } else { "off" });
+            }
+            _ => {
+                return {
+                    self.send_typed(&typed);
+                    false
+                };
+            }
+        }
+        self.input.clear();
+        false
+    }
+
+    fn send_typed(&mut self, typed: &str) {
+        let mut text = typed.to_string();
+        for (tag, pasted) in &self.pastes {
+            text = text.replacen(tag, pasted, 1);
+        }
+        let root = self.root();
+        let mut parts = Vec::new();
+        for word in typed.split_whitespace() {
+            let Some(path) = word
+                .strip_prefix('@')
+                .map(|p| root.join(p))
+                .filter(|p| p.exists())
+            else {
+                continue;
+            };
+            match context::gather(&path) {
+                Ok((found, _)) => parts.extend(found),
+                Err(why) => return self.status = visible(&why),
+            }
+        }
+        if !parts.is_empty() && self.listed != typed {
+            let list: Vec<String> = parts
+                .iter()
+                .map(|p| format!("{} ({} B)", p.name, p.text.len()))
+                .collect();
+            let total: usize = parts.iter().map(|p| p.text.len()).sum();
+            let warn = match parts.iter().any(context::looks_secret) {
+                true => " ⚠ MAY HOLD SECRETS.",
+                false => "",
+            };
+            self.status = visible(&format!(
+                "Sending {total} B: {}.{warn} Enter again to send.",
+                list.join(", ")
+            ));
+            self.listed = typed.into();
+            return;
+        }
+        let chat = match (&self.view, self.peek) {
+            (Some(id), _) => Some(id.clone()),
+            (None, true) => self.selected_id(),
+            (None, false) => None,
+        };
+        if self.send_to(chat, context::prompt(&parts, &text), typed.into()) {
+            self.input.clear();
+            self.pastes.clear();
+            self.listed.clear();
+            self.status.clear();
+            self.scroll = 0;
+        }
+    }
+
+    /// Returns true when the editor should open.
+    fn key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && key.code == KeyCode::Char('c') {
+            match self.running.as_mut() {
+                Some((_, _, command)) => command.kill(),
+                None => self.quit = true,
+            }
+            return false;
+        }
+        self.status.clear(); // any other key dismisses the last message
+        match key.code {
+            KeyCode::PageUp => {
+                return {
+                    self.scroll += 10;
+                    false
+                };
+            }
+            KeyCode::PageDown => {
+                return {
+                    self.scroll = self.scroll.saturating_sub(10);
+                    false
+                };
+            }
+            _ => {}
+        }
+        if self.ask.is_some() {
+            self.key_ask(key);
+            return false;
+        }
+        if self.help {
+            self.help = false;
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('o') if ctrl => self.expanded = !self.expanded,
+            KeyCode::Char('f') if ctrl => {
+                self.open_chat(None);
+                self.find = Some(String::new());
+                self.selected = 0;
+            }
+            KeyCode::Char('t') if ctrl => {
+                if let Some(chat) = self.view.clone().or_else(|| self.selected_id()) {
+                    self.request(Request::Pin { chat });
+                }
+            }
+            KeyCode::Char('x') if ctrl => {
+                if let Some(chat) = self.view.clone().or_else(|| self.selected_id()) {
+                    self.request(Request::Stop { chat });
+                }
+            }
+            KeyCode::Char(c @ '1'..='9') if alt => {
+                let id = self
+                    .ordered()
+                    .get(c as usize - '1' as usize)
+                    .map(|(_, r)| r.id.clone());
+                if id.is_some() {
+                    self.open_chat(id);
+                }
+            }
+            KeyCode::BackTab => {
+                self.auto = !self.auto;
+                self.status = format!(
+                    "auto mode {}",
+                    if self.auto {
+                        "on: new files are written without asking"
+                    } else {
+                        "off"
+                    }
+                );
+            }
+            KeyCode::Tab => self.tab(),
+            KeyCode::Esc => {
+                if self.saving.take().is_some() || self.picked.take().is_some() {
+                } else if self.peek || self.find.is_some() {
+                    self.peek = false;
+                    self.find = None;
+                } else if !self.input.is_empty() {
+                    self.input.clear();
+                    self.pastes.clear();
+                } else if self.view.is_some() {
+                    self.open_chat(None);
+                } else {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Backspace => match (&mut self.find, &mut self.saving) {
+                (_, Some(path)) => drop(path.pop()),
+                (Some(find), _) => drop(find.pop()),
+                _ => match self.pastes.last() {
+                    // a folded paste goes as a whole
+                    Some((tag, _)) if self.input.ends_with(tag) => {
+                        self.input.truncate(self.input.len() - tag.len());
+                        self.pastes.pop();
+                    }
+                    _ => drop(self.input.pop()),
+                },
+            },
+            KeyCode::Up if self.view.is_none() => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down if self.view.is_none() => {
+                self.selected = (self.selected + 1).min(self.ordered().len().saturating_sub(1));
+            }
+            KeyCode::Up => self.scroll += 1,
+            KeyCode::Down => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Left if self.input.is_empty() && self.view.is_some() => self.open_chat(None),
+            KeyCode::Right if self.input.is_empty() && self.view.is_none() => {
+                let id = self.selected_id();
+                self.find = None;
+                self.open_chat(id);
+            }
+            KeyCode::Enter => {
+                if let Some(path) = self.saving.take() {
+                    self.save_picked(path);
+                } else if !self.input.trim().is_empty() {
+                    return self.submit();
+                } else if self.view.is_none() {
+                    let id = self.selected_id();
+                    self.find = None;
+                    self.open_chat(id);
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !alt => self.typed(c),
+            _ => {}
+        }
+        false
+    }
+
+    fn typed(&mut self, c: char) {
+        if let Some(path) = &mut self.saving {
+            return path.push(c);
+        }
+        if let Some(find) = &mut self.find {
+            self.selected = 0;
+            return find.push(c);
+        }
+        if self.input.is_empty() {
+            match c {
+                '?' => return self.help = true,
+                ' ' if self.view.is_none() => return self.peek = !self.peek,
+                's' if self.picked.is_some() => return self.saving = Some(String::new()),
+                'r' if self.picked.is_some() => {
+                    if let Some(code) = self.picked_code() {
+                        self.ask = Some((Ask::Run(None, code.trim().into()), Instant::now()));
+                    }
+                    return;
+                }
+                'a' if self
+                    .open
+                    .as_ref()
+                    .is_some_and(|c| c.broken && c.work.is_none()) =>
+                {
+                    let body = "Your last block was cut off or malformed. Send it again, complete.";
+                    self.send_to(
+                        self.view.clone(),
+                        body.into(),
+                        "(asked for the block again)".into(),
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.picked = None;
+        self.input.push(c);
+    }
+
+    fn key_ask(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Left {
+            return self.open_chat(None); // decide later: it stays pending
+        }
+        if self
+            .ask
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() < SETTLE)
+        {
+            return;
+        }
+        let yes = match key.code {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if actions::is_yes(c) {
+                    true
+                } else if c.eq_ignore_ascii_case(&'n') {
+                    false
+                } else {
+                    return;
+                }
+            }
+            KeyCode::Enter | KeyCode::Esc => false,
+            _ => return,
+        };
+        if let Some((ask, _)) = self.ask.take() {
+            self.answer(ask, yes);
+        }
+    }
+
+    fn tab(&mut self) {
+        let word = self
+            .input
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default();
+        if let Some(path) = word.strip_prefix('@') {
+            if let Some(done) = complete(&self.root(), path) {
+                self.input.truncate(self.input.len() - path.len());
+                self.input += &done;
+            }
+        } else if self.input.is_empty() {
+            let count = self.open.as_ref().map_or(0, |c| code_blocks(c).len());
+            // newest first, then older ones
+            self.picked = (count > 0).then(|| match self.picked {
+                Some(i) if i > 0 => i - 1,
+                _ => count - 1,
+            });
+        }
+    }
+
+    fn picked_code(&self) -> Option<String> {
+        code_blocks(self.open.as_ref()?)
+            .into_iter()
+            .nth(self.picked?)
+    }
+
+    fn save_picked(&mut self, path: String) {
+        let Some(content) = self.picked_code() else {
+            return;
+        };
+        match actions::plan(&self.root(), &Block::File { path, content }) {
+            Ok(change) => {
+                // saving was asked for by name: still show it before writing
+                self.ask = Some((Ask::Change(None, change), Instant::now()));
+                self.picked = None;
+            }
+            Err(why) => self.status = visible(&why),
+        }
+    }
+
+    fn edit_system(&mut self, terminal: &mut DefaultTerminal) {
+        let Ok(path) = store::dir().map(|d| d.join("system.md")) else {
+            return;
+        };
+        let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR"));
+        let editor =
+            editor.unwrap_or_else(|_| if cfg!(windows) { "notepad" } else { "nano" }.into());
+        stop_terminal();
+        let mut words = editor.split_whitespace();
+        let program = words.next().unwrap_or("nano");
+        let ran = std::process::Command::new(program)
+            .args(words)
+            .arg(&path)
+            .status();
+        *terminal = start_terminal();
+        let _ = terminal.clear();
+        self.status = match ran {
+            Ok(_) => {
+                "Saved prompt is used in new chats; /system resend adds it to this one.".into()
+            }
+            Err(e) => format!("could not start {program}: {e}"),
+        };
+    }
+
+    fn draw(&self, f: &mut Frame) {
+        let question = self.question_lines(f.area().width as usize);
+        let bottom = match question.len() {
+            0 => 3,
+            n => (n as u16).min(f.area().height.saturating_sub(6)).max(3),
+        };
+        let [head, body, box_, hints] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(bottom),
+            Constraint::Length(1),
+        ])
+        .areas(f.area());
+        let width = body.width as usize;
+        let dim = Style::new().add_modifier(Modifier::DIM);
+
+        let title = match (&self.view, &self.open) {
+            (Some(_), Some(chat)) => format!("ds · {}", visible(&chat.title)),
+            _ => {
+                let need = self.rows.iter().filter(|r| r.needs_input).count();
+                let working = self.rows.iter().filter(|r| r.working.is_some()).count();
+                let done = self.rows.len() - need - working;
+                format!("ds · {need} need input · {working} working · {done} completed")
+            }
+        };
+        f.render_widget(
+            Line::styled(title, Style::new().add_modifier(Modifier::BOLD)),
+            head,
+        );
+
+        if self.view.is_some() {
+            let lines = self.chat_lines(width);
+            let height = body.height as usize;
+            let top = lines.len().saturating_sub(height);
+            let start = top.saturating_sub(self.scroll);
+            f.render_widget(Paragraph::new(lines[start..].to_vec()), body);
+        } else {
+            let (lines, at) = self.list_lines(width);
+            let skip = at.saturating_sub((body.height as usize).saturating_sub(3));
+            f.render_widget(
+                Paragraph::new(lines[skip.min(lines.len())..].to_vec()),
+                body,
+            );
+        }
+
+        if question.is_empty() {
+            let (label, text) = match (&self.saving, &self.find) {
+                (Some(path), _) => ("save as", path.as_str()),
+                (_, Some(find)) => ("find", find.as_str()),
+                _ if self.peek => ("reply", self.input.as_str()),
+                _ if self.view.is_some() => ("message", self.input.as_str()),
+                _ => ("new chat", self.input.as_str()),
+            };
+            // keep the end of a long line in sight
+            let room = (box_.width as usize).saturating_sub(3);
+            let text = visible(text).replace('\n', "⏎");
+            let skip = text.chars().count().saturating_sub(room);
+            let shown: String = text.chars().skip(skip).collect();
+            let frame = Frame_::new().borders(Borders::ALL).title(label);
+            f.render_widget(Paragraph::new(format!("{shown}▏")).block(frame), box_);
+        } else {
+            f.render_widget(Paragraph::new(question), box_);
+        }
+
+        let hint = match (&self.running, self.status.is_empty()) {
+            (Some((_, _, c)), _) => format!(
+                "{} Running… {}s · Ctrl+C stops it",
+                self.spinner(),
+                c.seconds()
+            ),
+            (_, false) => self.status.clone(),
+            _ => format!(
+                "? help · Enter open · ← back · Esc close{}{}{}",
+                if self.auto { " · AUTO" } else { "" },
+                if self.think { " · think" } else { "" },
+                if self.search { " · search" } else { "" },
+            ),
+        };
+        f.render_widget(Line::styled(hint, dim), hints);
+
+        if self.help {
+            let area = f.area();
+            f.render_widget(Clear, area);
+            f.render_widget(
+                Paragraph::new(HELP).block(Frame_::new().borders(Borders::ALL).title("help")),
+                area,
+            );
+        }
+    }
+
+    fn spinner(&self) -> &'static str {
+        SPINNER[self.tick % SPINNER.len()]
+    }
+
+    /// The question and what it is about; empty when nothing is asked.
+    fn question_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let Some((ask, _)) = &self.ask else {
+            return Vec::new();
+        };
+        let (detail, question) = match ask {
+            Ask::Change(_, change) => (
+                change.preview(),
+                format!("Write {}? [y/N]", visible(&change.path)),
+            ),
+            Ask::Read(_, path) => (
+                String::new(),
+                format!("Send {} to DeepSeek? [y/N]", visible(path)),
+            ),
+            Ask::Run(_, command) => (command.clone(), "Run? [y/N]".to_string()),
+            Ask::SendResults => (
+                self.results.join("\n\n"),
+                "Send this to DeepSeek? [y/N]".to_string(),
+            ),
+        };
+        // the whole text can be read: PageUp and PageDown move through it
+        let all: Vec<String> = visible(&detail)
+            .lines()
+            .flat_map(|l| wrap(l, width))
+            .collect();
+        let room = 12;
+        let start = self.scroll.min(all.len().saturating_sub(room));
+        let start = match ask {
+            Ask::Run(..) | Ask::Change(..) => start,
+            _ => 0,
+        };
+        let mut out: Vec<Line> = all
+            .iter()
+            .skip(start)
+            .take(room)
+            .map(|l| {
+                let color = match l.chars().next() {
+                    Some('+') => Color::Green,
+                    Some('-') => Color::Red,
+                    _ => Color::Reset,
+                };
+                Line::styled(l.clone(), Style::new().fg(color))
+            })
+            .collect();
+        if all.len() > room {
+            out.push(Line::raw(format!(
+                "… {} lines in all, PageUp/PageDown to read them",
+                all.len()
+            )));
+        }
+        let warn = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+        out.push(Line::styled(question, warn));
+        out
+    }
+
+    /// The list, and the line the selection is on.
+    fn list_lines(&self, width: usize) -> (Vec<Line<'static>>, usize) {
+        let (mut lines, mut at, mut last) = (Vec::new(), 0, "");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for (i, (group, row)) in self.ordered().into_iter().enumerate() {
+            if group != last {
+                lines.push(Line::styled(
+                    group,
+                    Style::new().add_modifier(Modifier::BOLD),
+                ));
+                last = group;
+            }
+            let (icon, color) = match (&row.working, row.needs_input) {
+                (Some(_), _) => (self.spinner(), Color::Cyan),
+                (None, true) => ("✻", Color::Yellow),
+                _ => ("✔", Color::Green),
+            };
+            let summary = match &row.working {
+                Some(w) => format!("{} {}s", w.step, now.saturating_sub(w.since)),
+                None => row.summary.clone(),
+            };
+            let age = age(now.saturating_sub(row.updated as u64));
+            let title = cut(&visible(&row.title), width / 3);
+            let room = width.saturating_sub(title.chars().count() + age.len() + 8);
+            let summary = cut(&visible(&summary).replace('\n', " "), room);
+            let gap = " ".repeat(room.saturating_sub(summary.chars().count()));
+            let mut style = Style::new();
+            if i == self.selected {
+                style = style.add_modifier(Modifier::REVERSED);
+                at = lines.len();
+            }
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {icon} "), Style::new().fg(color)),
+                Span::styled(format!("{title}  "), style),
+                Span::styled(
+                    format!("{summary}{gap}  {age}"),
+                    style.add_modifier(Modifier::DIM),
+                ),
+            ]));
+            if self.peek && i == self.selected {
+                let peek = if row.summary.is_empty() {
+                    "(nothing to show)"
+                } else {
+                    &row.summary
+                };
+                for l in wrap(&visible(peek), width.saturating_sub(6)) {
+                    lines.push(Line::raw(format!("     │ {l}")));
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines.push(Line::raw("No chats yet. Type a message and press Enter."));
+        }
+        (lines, at)
+    }
+
+    fn chat_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        let Some(chat) = &self.open else { return out };
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        if !chat.ours {
+            out.push(Line::raw(
+                "The history of this chat cannot be loaded yet: the call is not recorded.",
+            ));
+        }
+        let folded = |text: &str| -> String {
+            let n = text.lines().count();
+            if self.expanded || n <= FOLD {
+                return text.into();
+            }
+            let head: Vec<&str> = text.lines().take(3).collect();
+            format!("{}\n… {} more lines (Ctrl+O)", head.join("\n"), n - 3)
+        };
+        let mut block = 0;
+        for m in &chat.messages {
+            out.push(Line::raw(""));
+            match m.who {
+                Who::You => {
+                    let style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                    for l in folded(&visible(&m.text))
+                        .lines()
+                        .flat_map(|l| wrap(l, width.saturating_sub(2)))
+                    {
+                        out.push(Line::styled(format!("> {l}"), style));
+                    }
+                }
+                Who::Note => {
+                    for l in folded(&visible(&m.text))
+                        .lines()
+                        .flat_map(|l| wrap(l, width))
+                    {
+                        out.push(Line::styled(l, dim.fg(Color::Yellow)));
+                    }
+                }
+                Who::Reply => {
+                    if !m.think.is_empty() {
+                        match self.expanded {
+                            true => out.extend(
+                                m.think
+                                    .lines()
+                                    .flat_map(|l| wrap(l, width))
+                                    .map(|l| Line::styled(l, dim)),
+                            ),
+                            false => out.push(Line::styled(
+                                format!("▸ Thinking ({} lines, Ctrl+O)", m.think.lines().count()),
+                                dim,
+                            )),
+                        }
+                    }
+                    let text = match self.expanded {
+                        true => m.text.clone(),
+                        false => blocks::fold(&m.text, &chat.code),
+                    };
+                    markdown(&visible(&text), width, &mut block, self.picked, &mut out);
+                }
+            }
+        }
+        if let Some(work) = &chat.work {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let line = format!(
+                "{} {} {}s",
+                self.spinner(),
+                work.step,
+                now.saturating_sub(work.since)
+            );
+            out.push(Line::styled(line, Style::new().fg(Color::Cyan)));
+        } else if self.ask.is_some() {
+            out.push(Line::styled(
+                format!("{} Waiting for your approval", self.spinner()),
+                Style::new().fg(Color::Yellow),
+            ));
+        }
+        out
+    }
+}
+
+/// Headings, code fences, `code` and **bold**.
+// ponytail: line by line; a style cut by wrapping is lost.
+fn markdown(
+    text: &str,
+    width: usize,
+    block: &mut usize,
+    picked: Option<usize>,
+    out: &mut Vec<Line<'static>>,
+) {
+    let mut fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fence = !fence;
+            if !fence {
+                *block += 1;
+            }
+            out.push(Line::styled(
+                "───",
+                Style::new().add_modifier(Modifier::DIM),
+            ));
+            continue;
+        }
+        for piece in wrap(line, width) {
+            if fence {
+                let mut style = Style::new().fg(Color::Green);
+                if picked == Some(*block) {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                out.push(Line::styled(piece, style));
+            } else if line.starts_with('#') {
+                out.push(Line::styled(
+                    piece,
+                    Style::new().add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                let mut spans = Vec::new();
+                for (i, part) in piece.split('`').enumerate() {
+                    if i % 2 == 1 {
+                        spans.push(Span::styled(
+                            part.to_string(),
+                            Style::new().fg(Color::Magenta),
+                        ));
+                        continue;
+                    }
+                    for (j, part) in part.split("**").enumerate() {
+                        let style = match j % 2 {
+                            1 => Style::new().add_modifier(Modifier::BOLD),
+                            _ => Style::new(),
+                        };
+                        spans.push(Span::styled(part.to_string(), style));
+                    }
+                }
+                out.push(Line::from(spans));
+            }
+        }
+    }
+}
+
+/// The ordinary code blocks of a chat's replies, oldest first.
+fn code_blocks(chat: &Chat) -> Vec<String> {
+    let mut found = Vec::new();
+    for m in chat.messages.iter().filter(|m| m.who == Who::Reply) {
+        let mut open: Option<String> = None;
+        for line in blocks::fold(&m.text, &chat.code).lines() {
+            match (line.trim_start().starts_with("```"), open.as_mut()) {
+                (true, None) => open = Some(String::new()),
+                (true, Some(_)) => found.extend(open.take()),
+                (false, Some(code)) => *code += &format!("{line}\n"),
+                (false, None) => {}
+            }
+        }
+    }
+    found
+}
+
+/// Completes the path after `@` as far as all matches agree.
+fn complete(root: &Path, typed: &str) -> Option<String> {
+    let (dir, start) = match typed.rfind('/') {
+        Some(i) => typed.split_at(i + 1),
+        None => ("", typed),
+    };
+    let mut names: Vec<String> = std::fs::read_dir(root.join(dir))
+        .ok()?
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let name = e.file_name().into_string().ok()?;
+            let end = if e.file_type().ok()?.is_dir() {
+                "/"
+            } else {
+                ""
+            };
+            name.starts_with(start).then(|| name + end)
+        })
+        .collect();
+    names.sort();
+    let first = names.first()?;
+    let common = names.iter().fold(first.len(), |n, name| {
+        first[..n]
+            .char_indices()
+            .zip(name.chars())
+            .take_while(|((_, a), b)| a == b)
+            .last()
+            .map_or(0, |((i, c), _)| i + c.len_utf8())
+    });
+    Some(format!("{dir}{}", &first[..common]))
+}
+
+fn wrap(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(10);
+    let mut out = Vec::new();
+    let mut rest: Vec<char> = line.replace('\t', "    ").chars().collect();
+    while rest.len() > width {
+        let cut = rest[..width]
+            .iter()
+            .rposition(|c| *c == ' ')
+            .filter(|i| *i > width / 2)
+            .map_or(width, |i| i + 1);
+        out.push(rest.drain(..cut).collect());
+    }
+    out.push(rest.into_iter().collect());
+    out
+}
+
+fn cut(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.into();
+    }
+    text.chars()
+        .take(width.saturating_sub(1))
+        .chain(['…'])
+        .collect()
+}
+
+fn age(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers() {
+        assert_eq!(wrap("aaaa bbbb cccc", 10), ["aaaa bbbb ", "cccc"]);
+        assert_eq!(cut("abcdef", 4), "abc…");
+        assert_eq!(age(7200), "2h");
+        assert_eq!(
+            complete(Path::new(env!("CARGO_MANIFEST_DIR")), "Carg").as_deref(),
+            Some("Cargo.")
+        );
+    }
+}
