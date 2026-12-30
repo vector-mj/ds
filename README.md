@@ -96,6 +96,12 @@ written without asking. Edits, overwrites and hidden files always ask. Paths
 outside the folder the chat started in, and anything inside `.git`, are refused.
 `ds "question"` never writes files or runs commands.
 
+## Your own commands
+
+In an open chat in `ds agents`, a line starting with `!` runs on your machine, in
+the chat's folder, at once: `!python3 hello.py`. The output appears in the chat,
+and `ds` asks before sending it to DeepSeek. It cannot take keyboard input.
+
 ## Limits
 
 - Only the first page of the chat list is fetched.

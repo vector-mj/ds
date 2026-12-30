@@ -32,6 +32,7 @@ Space peek and reply   Alt+1..9 jump   Ctrl+T pin   Ctrl+F find
 Ctrl+X stop   Ctrl+O expand   Shift+Tab auto mode   Ctrl+C stop command / quit
 Type in the list and press Enter to start a chat.
 @path attaches a file or folder (Tab completes).
+!command runs it in the chat's folder.
 In a chat, Tab on an empty box picks a code block: s saves it, r runs it.
 a asks again for a broken block.
 /system   /system resend   /think   /search";
@@ -366,10 +367,9 @@ impl App {
         let report = format!("Ran `{command}` ({status}):\n```\n{output}\n```");
         let note = visible(&report);
         self.results.push(report);
-        match id {
-            Some(id) => self.resolve(id, note),
-            None => self.status = format!("command ended: {status}"),
-        }
+        // no action has id 0: the output is only noted in the chat
+        self.status = format!("command ended: {status}");
+        self.resolve(id.unwrap_or(0), note);
     }
 
     fn send_to(&mut self, chat: Option<String>, prompt: String, shown: String) -> bool {
@@ -414,6 +414,11 @@ impl App {
         let typed = self.input.trim().to_string();
         match typed.as_str() {
             "" => return false,
+            // typing it is the yes; commands DeepSeek asks for still need one
+            t if t.starts_with('!') => {
+                self.run_typed(t[1..].trim());
+                return false;
+            }
             "/system" => {
                 self.input.clear();
                 return true;
@@ -442,6 +447,26 @@ impl App {
         }
         self.input.clear();
         false
+    }
+
+    fn run_typed(&mut self, command: &str) {
+        if self.view.is_none() {
+            self.status = "Open a chat to run !commands.".into();
+        } else if self.running.is_some() {
+            self.status = "A command is already running.".into();
+        } else if self.pastes.iter().any(|(tag, _)| command.contains(tag)) {
+            self.status = "Type the command: a long paste is not run.".into();
+        } else if !command.is_empty() {
+            match actions::start(&self.root(), command) {
+                Ok(running) => {
+                    self.running = Some((None, command.into(), running));
+                    self.input.clear();
+                    self.status.clear();
+                    self.scroll = 0;
+                }
+                Err(why) => self.status = why,
+            }
+        }
     }
 
     fn send_typed(&mut self, typed: &str) {
