@@ -45,6 +45,7 @@ Files live in `~/.config/ds` (`%APPDATA%\ds` on Windows).
 ```
 ds Hey how are you?              # new chat, streams the answer, exits
 ds -f main.rs "explain this"     # with a file or folder (or @path in the question)
+ds -s what is new in Rust       # with Search; -t for DeepThink (not with --browser)
 ds -c and why is that?          # continue your latest chat
 ds :k3x9 show an example        # continue one, by the code shown after it
 ds :rust show an example        # or by a word of its title

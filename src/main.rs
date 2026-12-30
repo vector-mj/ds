@@ -21,6 +21,7 @@ const USAGE: &str = "usage: ds [-f PATH]... question...   (also reads piped text
        ds ls (or ds list)       list the chats to continue
        ds agents
        ds login [--token | --cookies FILE] | ds logout | ds doctor [--send]
+       -t/--think turns DeepThink on, -s/--search turns Search on.
        --debug logs each call. --browser [NAME] uses a real browser window: chrome (default), chromium,
        edge, brave, vivaldi, opera or firefox.";
 
@@ -90,17 +91,20 @@ enum To<'a> {
     Named(&'a str),
 }
 
-/// The files, the question and the chat it is for.
-type Parsed<'a> = (Vec<&'a str>, String, To<'a>);
+/// The files, the question, the chat it is for, and DeepThink and Search.
+type Parsed<'a> = (Vec<&'a str>, String, To<'a>, (bool, bool));
 
 /// Splits the flags from the question; `@path` words also attach.
 fn parse<'a>(words: &[&'a str]) -> Result<Parsed<'a>, String> {
     let (mut files, mut question, mut to) = (Vec::new(), Vec::new(), To::New);
     let mut words = words.iter().copied();
+    let (mut think, mut search) = (false, false);
     while let Some(word) = words.next() {
         match word {
             "-f" => files.push(words.next().ok_or(USAGE)?),
             "-c" => to = To::Latest,
+            "-t" | "--think" => think = true,
+            "-s" | "--search" => search = true,
             // only before the question: ":wq" inside one is just a word
             w if question.is_empty() && to == To::New && w.len() > 1 && w.starts_with(':') => {
                 to = To::Named(&w[1..]);
@@ -116,7 +120,7 @@ fn parse<'a>(words: &[&'a str]) -> Result<Parsed<'a>, String> {
             _ => {}
         }
     }
-    Ok((files, question.join(" "), to))
+    Ok((files, question.join(" "), to, (think, search)))
 }
 
 /// DeepSeek text is data: no control sequences reach the terminal.
@@ -137,7 +141,10 @@ fn client(debug: bool) -> Result<Client, String> {
 
 /// One question, one new chat. Never writes files or runs commands.
 fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), String> {
-    let (files, question, to) = parse(words)?;
+    let (files, question, to, (think, search)) = parse(words)?;
+    if browser.is_some() && (think || search) {
+        eprintln!("--think and --search are ignored with --browser: the page has its own switches");
+    }
     let mut parts = Vec::new();
     let mut uploads = Vec::new();
     for file in files {
@@ -211,8 +218,8 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
         prompt,
         shown: format!("{question}{names}"),
         dir: std::env::current_dir().map_err(|e| e.to_string())?,
-        think: false,
-        search: false,
+        think,
+        search,
         browser,
         plain: true,
         files: ids,
@@ -474,6 +481,18 @@ fn doctor(debug: bool, browser: &Option<String>, send: bool) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn think_and_search_flags() {
+        for words in [["-t", "-s", "hi"], ["--search", "--think", "hi"]] {
+            let parsed = parse(&words).unwrap();
+            assert_eq!((parsed.1.as_str(), parsed.3), ("hi", (true, true)));
+        }
+        assert_eq!(
+            parse(&["what", "does", "--", "-s"]).unwrap().3,
+            (false, false)
+        );
+    }
 
     #[test]
     fn arguments() {
