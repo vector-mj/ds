@@ -6,11 +6,12 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::clean;
 use crate::net::{Client, VOICE_RATE};
+use crate::{clean, speech};
 
 /// These take a WAV stream on stdin, so sound starts at once.
 const PLAYERS: [&[&str]; 3] = [
@@ -108,7 +109,7 @@ fn whole(api: &Client, chat: &str, stop: &AtomicBool) -> Result<Vec<u8>, String>
     Ok(wav)
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -186,7 +187,12 @@ const MIC_RATE: u32 = 16_000;
 /// A microphone being recorded.
 pub struct Recording {
     child: Child,
-    reader: JoinHandle<Vec<u8>>,
+    samples: Arc<Mutex<Vec<u8>>>,
+    /// What has been said so far, roughly.
+    pub live: Arc<Mutex<String>>,
+    stop: Arc<AtomicBool>,
+    reader: JoinHandle<()>,
+    since: Instant,
 }
 
 /// Programs that write raw 16-bit mono samples to stdout. `DS_MIC` replaces them.
@@ -223,44 +229,121 @@ impl Recording {
             })
             .ok_or("no recorder: install ffmpeg or alsa-utils, or set DS_MIC")?;
         let mut out = child.stdout.take().ok_or("the recorder has no output")?;
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let heard = samples.clone();
         let reader = std::thread::spawn(move || {
-            let mut samples = Vec::new();
+            let mut piece = [0; 4096];
             // ten minutes at most; a question is much shorter
-            let _ = (&mut out)
-                .take(u64::from(MIC_RATE) * 2 * 600)
-                .read_to_end(&mut samples);
-            samples
+            let most = MIC_RATE as usize * 2 * 600;
+            while let Ok(n @ 1..) = out.read(&mut piece) {
+                let mut samples = heard.lock().unwrap();
+                samples.extend_from_slice(&piece[..n]);
+                if samples.len() >= most {
+                    break;
+                }
+            }
         });
-        Ok(Recording { child, reader })
+        let live = Arc::new(Mutex::new(String::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        if std::env::var_os("DS_STT").is_none() {
+            let (samples, live, stop) = (samples.clone(), live.clone(), stop.clone());
+            // only a preview: what goes wrong is said when the recording ends
+            std::thread::spawn(move || speech::live(&samples, &live, &stop));
+        }
+        Ok(Recording {
+            child,
+            live,
+            stop,
+            samples,
+            reader,
+            since: Instant::now(),
+        })
+    }
+
+    pub fn seconds(&self) -> u64 {
+        self.since.elapsed().as_secs()
+    }
+
+    /// The recorder gave up, or the recording is as long as it may get.
+    pub fn ended(&self) -> bool {
+        self.reader.is_finished()
+    }
+
+    /// How loud the last tenth of a second was, 0 to 7.
+    pub fn level(&self) -> usize {
+        let samples = self.samples.lock().unwrap();
+        let whole = &samples[..samples.len() / 2 * 2];
+        loudness(&whole[whole.len().saturating_sub(MIC_RATE as usize / 5)..])
     }
 
     /// Stops and throws the sound away.
     pub fn cancel(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 
     /// Stops and turns what was said into text. Nothing leaves the machine.
     pub fn text(mut self) -> Result<String, String> {
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let samples = self.reader.join().map_err(|_| "the recording was lost")?;
+        self.reader.join().map_err(|_| "the recording was lost")?;
+        let samples = std::mem::take(&mut *self.samples.lock().unwrap());
         if samples.len() < MIC_RATE as usize / 2 {
             return Err("nothing was recorded: check the microphone, or set DS_MIC".into());
         }
-        let mut wav = wav_header(samples.len().try_into().unwrap_or(u32::MAX), MIC_RATE);
-        wav.extend(samples);
-        let dir = std::env::temp_dir().join(format!("ds-mic-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let file = dir.join("question.wav");
-        let text = write_new(&file, &wav).and_then(|()| transcribe(&dir, &file));
-        let _ = std::fs::remove_dir_all(&dir);
-        let text = spoken(&text?);
+        let text = match std::env::var("DS_STT") {
+            Ok(line) => own_program(&line, &samples)?,
+            Err(_) => speech::transcribe(&samples)?,
+        };
+        let text = spoken(&text);
         if text.is_empty() {
             return Err("no words were heard".into());
         }
         Ok(text)
+    }
+}
+
+/// The peak of 16-bit samples, each step twice as loud.
+fn loudness(samples: &[u8]) -> usize {
+    let peak = samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    (peak / 256)
+        .checked_ilog2()
+        .map_or(0, |n| n as usize + 1)
+        .min(7)
+}
+
+/// Whether speech can be turned into text yet.
+pub fn ready() -> bool {
+    std::env::var_os("DS_STT").is_some() || !speech::picked().is_empty()
+}
+
+/// `DS_STT` is a command that is given a WAV file and prints its text.
+fn own_program(line: &str, samples: &[u8]) -> Result<String, String> {
+    let mut words = line.split_whitespace();
+    let mut command = Command::new(words.next().ok_or("DS_STT is empty")?);
+    let mut wav = wav_header(samples.len().try_into().unwrap_or(u32::MAX), MIC_RATE);
+    wav.extend(samples);
+    let dir = std::env::temp_dir().join(format!("ds-mic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let file = dir.join("question.wav");
+    let out = write_new(&file, &wav).and_then(|()| {
+        let ran = command.args(words).arg(&file).stdin(Stdio::null()).output();
+        ran.map_err(|e| format!("DS_STT did not start: {e}"))
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = out?;
+    match out.status.success() {
+        true => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        false => Err("the DS_STT program failed".into()),
     }
 }
 
@@ -272,38 +355,6 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
 
     builder.create(dir)
-}
-
-/// `DS_STT` is a command that is given a WAV file and prints its text; without
-/// it, the `whisper` program.
-fn transcribe(dir: &Path, file: &Path) -> Result<String, String> {
-    let own = std::env::var("DS_STT").ok();
-    let mut command = match &own {
-        Some(line) => {
-            let mut words = line.split_whitespace();
-            let mut c = Command::new(words.next().ok_or("DS_STT is empty")?);
-            c.args(words).arg(file);
-            c
-        }
-        None => {
-            let mut c = Command::new("whisper");
-            c.arg(file)
-                .args(["--output_format", "txt", "--fp16", "False"]);
-            c.arg("--output_dir").arg(dir);
-            c
-        }
-    };
-    let out = command.stdin(Stdio::null()).output().map_err(|_| {
-        "no speech-to-text: `pip install openai-whisper`, or set DS_STT".to_string()
-    })?;
-    if !out.status.success() {
-        return Err("speech-to-text failed".into());
-    }
-    match own {
-        Some(_) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        None => std::fs::read_to_string(file.with_extension("txt"))
-            .map_err(|e| format!("speech-to-text left no text: {e}")),
-    }
 }
 
 /// One line, without the notes some programs add for silence or noise.
@@ -328,6 +379,12 @@ mod tests {
     fn transcripts_become_one_line() {
         assert_eq!(spoken(" - Hello\n[BLANK_AUDIO]\n there  \n"), "Hello there");
         assert_eq!(spoken("[BLANK_AUDIO]\n"), "");
+    }
+
+    #[test]
+    fn the_meter_goes_from_silence_to_full() {
+        let level = |v: i16| loudness(&v.to_le_bytes());
+        assert_eq!([level(0), level(300), level(i16::MIN)], [0, 1, 7]);
     }
 
     #[test]

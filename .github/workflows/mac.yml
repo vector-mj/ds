@@ -1,0 +1,45 @@
+name: mac
+# On its own, so that a long queue for GitHub's Macs never holds up a release:
+# `release` publishes the Linux programs, then this adds the Mac ones. If GitHub
+# gives up on the queue, re-run it, or start it by hand with the tag.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to add the Mac programs to, like v0.2.0. Empty only builds and tests
+permissions:
+  contents: read
+jobs:
+  mac:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG && format('refs/tags/{0}', env.TAG) || github.ref }}
+          persist-credentials: false
+      # one Mac builds both, to wait in the queue only once
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: target/aarch64-apple-darwin/release/ds --help
+      - name: Add them to the release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cp "target/$target/release/ds" "dist/ds-$target"
+          done
+          cd dist
+          for file in ds-*; do shasum -a 256 "$file" > "$file.sha256"; done
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ds-*

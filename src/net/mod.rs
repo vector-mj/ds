@@ -8,6 +8,7 @@ mod types;
 use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
@@ -138,6 +139,25 @@ enum Payload<'a> {
     Json(&'a Value),
     /// Content type and bytes.
     Bytes(&'a str, &'a [u8]),
+    /// The same, telling how much has gone out, in percent.
+    Upload(&'a str, &'a [u8], &'a AtomicU64),
+}
+
+/// Bytes on their way out.
+struct Counted<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    percent: &'a AtomicU64,
+}
+
+impl std::io::Read for Counted<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = std::io::Read::read(&mut &self.bytes[self.at..], out)?;
+        self.at += n;
+        let percent = self.at * 100 / self.bytes.len().max(1);
+        self.percent.store(percent as u64, Ordering::Relaxed);
+        Ok(n)
+    }
 }
 
 pub struct Client {
@@ -214,7 +234,15 @@ impl Client {
     }
 
     /// Uploads a file and waits until DeepSeek has read it. Returns its id.
-    pub fn upload(&self, name: &str, mime: &str, bytes: &[u8]) -> Result<String, Error> {
+    /// `percent` is what has gone out; DeepSeek reads it once that is 100.
+    pub fn upload(
+        &self,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+        percent: &AtomicU64,
+    ) -> Result<String, Error> {
+        percent.store(0, Ordering::Relaxed);
         let ep = endpoints::UPLOAD;
         if self.window.is_some() {
             return Err(Error::Api {
@@ -233,7 +261,7 @@ impl Client {
             endpoints::UPLOAD_THINKING,
         ];
         let mut file: types::File =
-            self.request(ep, Payload::Bytes(&kind, &body), &headers, |r| {
+            self.request(ep, Payload::Upload(&kind, &body, percent), &headers, |r| {
                 unwrap(ep, r)
             })?;
         let ep = endpoints::FETCH_FILES;
@@ -441,6 +469,17 @@ impl Client {
                 .send(body.to_string())
                 .map_err(network),
             (None, Payload::Bytes(kind, bytes)) => post(kind).send(bytes).map_err(network),
+            (None, Payload::Upload(kind, bytes, percent)) => {
+                let mut body = Counted {
+                    bytes,
+                    at: 0,
+                    percent,
+                };
+                post(kind)
+                    .header("content-length", bytes.len().to_string())
+                    .send(ureq::SendBody::from_reader(&mut body))
+                    .map_err(network)
+            }
         };
         let mut status = 0;
         let result = sent.and_then(|response| {
@@ -507,7 +546,7 @@ impl Client {
             Payload::Query((key, value)) => (format!("{url}?{key}={value}"), None),
             Payload::Json(body) => (url.to_string(), Some(body)),
             // `upload` refuses browser mode before this
-            Payload::Bytes(..) => (url.to_string(), None),
+            Payload::Bytes(..) | Payload::Upload(..) => (url.to_string(), None),
         };
         let mut headers = vec![endpoints::CLIENT_PLATFORM, endpoints::CLIENT_VERSION];
         if body.is_some() {
@@ -601,7 +640,7 @@ fn unwrap<T: DeserializeOwned>(endpoint: &'static str, r: Response<Body>) -> Res
     serde_json::from_value(biz).map_err(changed)
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {

@@ -5,6 +5,14 @@ use std::path::Path;
 /// Characters in one message, from the website's model settings.
 pub const LIMIT: usize = 2_621_440;
 
+/// Pasted or piped text from this many bytes on goes as a file, as on the website.
+// ponytail: the website's own threshold is not known; change it here if it matters
+const LONG: usize = 10_000;
+
+pub fn is_long(text: &str) -> bool {
+    text.len() >= LONG
+}
+
 #[derive(Debug)]
 pub struct Part {
     pub name: String,
