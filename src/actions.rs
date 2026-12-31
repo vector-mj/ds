@@ -344,6 +344,26 @@ pub fn dangers(command: &str) -> Vec<&'static str> {
     .collect()
 }
 
+/// `visible` for what people write: Persian or Hindi words hold joiners that
+/// belong there. Next to anything ASCII, as in code, they still show.
+pub fn readable(text: &str) -> String {
+    let letter = |c: Option<char>| c.is_some_and(|c| !c.is_ascii() && c.is_alphabetic());
+    let mut out = String::new();
+    let mut from = 0;
+    for (i, joiner) in text.match_indices(['\u{200c}', '\u{200d}']) {
+        let end = i + joiner.len();
+        // Hindi has a vowel sign or virama, not a letter, before a joiner
+        let before = text[..i].chars().next_back();
+        let before = letter(before) || matches!(before, Some('\u{0900}'..='\u{0dff}'));
+        if before && letter(text[end..].chars().next()) {
+            out += &visible(&text[from..i]);
+            out += joiner;
+            from = end;
+        }
+    }
+    out + &visible(&text[from..])
+}
+
 /// Text from outside with its control and direction characters spelled out.
 pub fn visible(text: &str) -> String {
     let hidden = |c: char| {
@@ -690,5 +710,13 @@ mod tests {
         run.kill();
         while run.poll().is_none() {}
         assert!(run.seconds() < 5);
+    }
+
+    #[test]
+    fn joiners_stay_in_words_and_show_in_code() {
+        assert_eq!(readable("می\u{200c}خواهم"), "می\u{200c}خواهم");
+        assert_eq!(readable("rm\u{200c} -rf"), "rm\\u{200c} -rf");
+        assert_eq!(readable("\u{202e}می"), "\\u{202e}می");
+        assert!(visible("می\u{200c}خواهم").contains("200c"));
     }
 }

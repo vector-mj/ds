@@ -1,0 +1,53 @@
+name: windows
+# On its own, like `mac`: a long queue here never holds up a release.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to add the Windows programs to, like v0.2.0. Empty only builds and tests
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    strategy:
+      fail-fast: false # each adds its own program
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG && format('refs/tags/{0}', env.TAG) || github.ref }}
+          persist-credentials: false
+      # the TLS library needs clang on Windows ARM
+      - if: runner.arch == 'ARM64'
+        run: echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+      - run: rustup target add "$TARGET"
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target "$TARGET"
+      - run: target/$TARGET/release/ds.exe --help
+      - name: Add it to the release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist
+          cp "target/$TARGET/release/ds.exe" "dist/ds-$TARGET.exe"
+          cd dist
+          sha256sum --text "ds-$TARGET.exe" > "ds-$TARGET.exe.sha256"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ds-*

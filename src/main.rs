@@ -4,8 +4,10 @@ mod allow;
 mod blocks;
 mod context;
 mod daemon;
+mod export;
 mod net;
 mod sandbox;
+mod speech;
 mod store;
 mod ui;
 mod voice;
@@ -13,7 +15,8 @@ mod voice;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use crossterm::event::{self, Event as Key, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
@@ -35,12 +38,17 @@ Ask
 Voice
   ds --say question...               ask, then hear the answer
   ds listen [-c | :CODE] [--say]     ask by speaking
+  ds speech [LANGUAGE...]            list the languages it understands, or pick
+                                     yours: `ds speech en fa` downloads them
+  ds speech remove LANGUAGE          give one up and delete its model
   ds say [:CODE [FILE.wav]]          read the latest reply aloud, or save it
   ds voice [NAME]                    list the voices, or pick one
 
 Chats
   ds agents                          the full screen (? for its keys)
-  ds ls                              list the chats and their codes
+  ds ls [TEXT]                       list the chats and their codes, or those
+                                     with TEXT in the title or the messages
+  ds export :CODE [FILE.md]          save one as Markdown
   ds stop|continue|delete :CODE
   ds pin :CODE                       again to unpin
   ds rename :CODE new title
@@ -96,6 +104,20 @@ fn main() -> ExitCode {
         ["listen", ref rest @ ..] if rest.iter().all(|w| w.starts_with(['-', ':'])) => {
             listen(debug, browser, rest)
         }
+        ["speech", "remove", code] if code.len() == 2 || speech::find(code).is_some() => {
+            speech::find(code)
+                .ok_or_else(|| format!("no language {code:?}: see `ds speech`"))
+                .and_then(speech::remove)
+                .map(|done| println!("{done}"))
+        }
+        // two letters are a mistyped code, not a question
+        ["speech", ref codes @ ..]
+            if codes
+                .iter()
+                .all(|c| c.len() == 2 || speech::find(c).is_some()) =>
+        {
+            speech_languages(codes)
+        }
         ["logout"] => logout(false),
         ["logout", "--all"] => direct(debug, &browser)
             .and_then(|api| account::logout_all(&api))
@@ -112,7 +134,12 @@ fn main() -> ExitCode {
         ["export", path] if path.ends_with(".zip") => {
             direct(debug, &browser).and_then(|api| account::export(&api, path))
         }
+        ["export", code] if code.starts_with(':') => export_chat(debug, code, None),
+        ["export", code, path] if code.starts_with(':') && path.ends_with(".md") => {
+            export_chat(debug, code, Some(path))
+        }
         ["ls" | "list"] => list(debug, browser),
+        ["ls", ..] => find(debug, browser, &words[1..].join(" ")),
         ["skills"] => list_skills(),
         ["allow"] => allowed(None),
         ["allow", "remove", number] => allowed(Some(number)),
@@ -244,18 +271,91 @@ fn read_aloud(
     }
 }
 
+/// `ds speech` lists the languages; with some, downloads what they need.
+fn speech_languages(codes: &[&str]) -> Result<(), String> {
+    if codes.is_empty() {
+        let picked = speech::picked();
+        let mut out = io::stdout();
+        let mut here = Vec::new();
+        for l in speech::listed() {
+            let mark = if picked.contains(&l) { "*" } else { " " };
+            let size = speech::on_disk(l).map_or(String::new(), |bytes| {
+                here.push(l.code);
+                format!("downloaded, {} MB", bytes.div_ceil(1_000_000))
+            });
+            let line = format!("{mark} {:<12} {:<24} {size}", l.code, l.name);
+            let _ = writeln!(out, "{}", line.trim_end());
+        }
+        let here = match here.is_empty() {
+            true => "none".into(),
+            false => here.join(" "),
+        };
+        eprintln!("\nDownloaded: {here}   (* are the ones you speak)");
+        eprintln!("ds speech CODE... picks yours, ds speech remove CODE deletes one");
+        return Ok(());
+    }
+    let languages = codes
+        .iter()
+        .map(|c| speech::find(c).ok_or_else(|| format!("no language {c:?}: see `ds speech`")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let size = speech::download_size(&languages);
+    if size > 0 {
+        eprintln!("downloading {} MB", size.div_ceil(1_000_000));
+    }
+    let (shown, mut last) = (io::stderr().is_terminal(), None);
+    let done = speech::set_up(&languages, &mut |percent| {
+        if shown && last != Some(percent) {
+            eprint!("\r{}", bar(percent));
+            last = Some(percent);
+        }
+    });
+    if last.is_some() {
+        eprintln!();
+    }
+    println!("{}", done?);
+    Ok(())
+}
+
 /// A question spoken into the microphone, shown before it is sent.
 fn listen(debug: bool, browser: Option<String>, flags: &[&str]) -> Result<(), String> {
     client(debug)?; // a missing login is said before anything is recorded
+    let terminal = "`ds listen` needs a terminal";
+    if !voice::ready() {
+        let said =
+            line("Which languages do you speak? (`ds speech` lists them)\nFor example: en fa\n> ");
+        let said = said.ok_or(terminal)?;
+        speech_languages(&said.split_whitespace().collect::<Vec<_>>())?;
+        if !voice::ready() {
+            return Ok(()); // just Enter: the list was shown
+        }
+    }
     let recording = voice::Recording::start()?;
-    let pressed = press_enter("Recording. Press Enter to stop.");
-    if !pressed {
+    let stop = AtomicBool::new(false);
+    let live = recording.live.clone();
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut shown = String::new();
+            while !stop.load(Ordering::Relaxed) {
+                let said = clean(&live.lock().unwrap());
+                if said != shown {
+                    let width = terminal::size().map_or(80, |(w, _)| w as usize);
+                    eprint!("\r\x1b[K{}", end_of(&said, width.saturating_sub(1)));
+                    shown = said;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let stopped = line("● Recording. Press Enter to stop.\n");
+        stop.store(true, Ordering::Relaxed);
+        stopped
+    });
+    if stopped.is_none() {
         recording.cancel();
-        return Err("`ds listen` needs a terminal".into());
+        return Err(terminal.into());
     }
     let text = recording.text()?;
-    eprintln!("> {text}");
-    if !confirm("Send it?") {
+    let answer = line(&format!("> {text}\nEnter sends it, n drops it: "));
+    if !answer.is_some_and(|a| matches!(a.to_lowercase().as_str(), "" | "y" | "yes")) {
         return Err("Nothing was sent.".into());
     }
     let mut words = flags.to_vec();
@@ -263,15 +363,30 @@ fn listen(debug: bool, browser: Option<String>, flags: &[&str]) -> Result<(), St
     ask(debug, browser, &words)
 }
 
-fn press_enter(message: &str) -> bool {
+/// The end of a text that fits in this many columns.
+fn end_of(text: &str, width: usize) -> String {
+    let (mut start, mut room) = (text.len(), width);
+    for (i, c) in text.char_indices().rev() {
+        let wide = ratatui::text::Line::raw(c.to_string()).width();
+        if wide > room {
+            break;
+        }
+        room -= wide;
+        start = i;
+    }
+    text[start..].to_string()
+}
+
+/// A line typed on the terminal itself, since stdin may be a pipe. None without one.
+fn line(prompt: &str) -> Option<String> {
     let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
-    let Ok(tty) = std::fs::File::open(tty) else {
-        return false;
-    };
-    eprintln!("{message}");
-    io::BufReader::new(tty)
-        .read_line(&mut String::new())
-        .is_ok()
+    let tty = std::fs::File::open(tty).ok()?;
+    eprint!("{prompt}");
+    let mut typed = String::new();
+    match io::BufReader::new(tty).read_line(&mut typed) {
+        Ok(1..) => Some(typed.trim().into()),
+        _ => None, // Ctrl+D is not Enter
+    }
 }
 
 /// For account commands, which are only ever sent directly.
@@ -281,6 +396,9 @@ fn direct(debug: bool, browser: &Option<String>) -> Result<Client, String> {
         None => client(debug),
     }
 }
+
+/// What piped text is called.
+const PIPED: &str = "piped input";
 
 /// One question, one new chat. Never writes files or runs commands.
 fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), String> {
@@ -312,7 +430,7 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
             .map_err(|e| format!("piped input: {e}"))?;
         if !piped.is_empty() {
             parts.push(context::Part {
-                name: "piped input".into(),
+                name: PIPED.into(),
                 text: piped,
             });
         }
@@ -324,7 +442,7 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
     daemon::ensure(debug)?;
     let chat = find_chat(&to)?;
     let above = store::skill_text(&store::skills_dir().map_err(|e| e.to_string())?, &skills)?;
-    let prompt = above + &context::prompt(&parts, &question);
+    let mut prompt = above.clone() + &context::prompt(&parts, &question);
     if prompt.len() > context::LIMIT {
         return Err(format!(
             "too large: one message holds {} characters",
@@ -356,9 +474,21 @@ fn ask(debug: bool, browser: Option<String>, words: &[&str]) -> Result<(), Strin
     for (path, mime) in uploads {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
-        eprintln!("uploading: {name} ({} bytes)", bytes.len());
-        ids.push(api.upload(&name, mime, &bytes).map_err(|e| e.to_string())?);
+        ids.push(upload(&api, &name, mime, &bytes)?);
         names += &format!(" [{name}]");
+    }
+    let piped = |p: &context::Part| p.name == PIPED && context::is_long(&p.text);
+    if browser.is_none()
+        && let Some(part) = parts.iter().find(|p| piped(p))
+    {
+        match upload(&api, "piped.txt", "text/plain", part.text.as_bytes()) {
+            Ok(id) => {
+                ids.push(id);
+                parts.retain(|p| !piped(p));
+                prompt = above + &context::prompt(&parts, &question);
+            }
+            Err(why) => eprintln!("sent inside the message instead: {why}"),
+        }
     }
     let sent = daemon::call(daemon::Request::Send {
         chat,
@@ -414,6 +544,84 @@ fn list(debug: bool, browser: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// `ds ls TEXT`: titles, and the messages of chats used here.
+fn find(debug: bool, browser: Option<String>, text: &str) -> Result<(), String> {
+    client(debug)?;
+    daemon::ensure(debug)?;
+    // for new titles; without a connection, what is known
+    let _ = daemon::call(daemon::Request::Refresh { browser });
+    let got = daemon::call(daemon::Request::Find { text: text.into() });
+    let got = got.map_err(|e| e.to_string())?;
+    let mut out = io::stdout();
+    let mut none = true;
+    for chat in &got.rows {
+        let line = got.found.iter().find(|(id, _)| *id == chat.id);
+        if line.is_none() && !chat.title.to_lowercase().contains(&text.to_lowercase()) {
+            continue;
+        }
+        none = false;
+        let title = clean(&chat.title).replace('\n', " ");
+        let _ = writeln!(out, ":{}  {title}", chat.code);
+        if let Some((_, line)) = line {
+            let _ = writeln!(out, "       {}", clean(line).trim());
+        }
+    }
+    match none {
+        true => Err(format!(
+            "no chat holds {text:?} (website chats count once opened here)"
+        )),
+        false => Ok(()),
+    }
+}
+
+fn export_chat(debug: bool, code: &str, path: Option<&str>) -> Result<(), String> {
+    client(debug)?;
+    daemon::ensure(debug)?;
+    let id = find_chat(&To::Named(&code[1..]))?;
+    let got = daemon::call(daemon::Request::State { open: id }).map_err(|e| e.to_string())?;
+    let chat = got.open.ok_or("no such chat")?;
+    let path = export::save(&chat, Path::new(""), path)
+        .map_err(|why| got.error.map_or(why.clone(), |e| format!("{why}: {e}")))?;
+    println!("saved {}", path.display());
+    Ok(())
+}
+
+/// A progress bar, the same everywhere.
+fn bar(percent: u64) -> String {
+    let full = (percent.min(100) / 5) as usize;
+    format!(
+        "{}{} {percent:>3}%",
+        "█".repeat(full),
+        "░".repeat(20 - full)
+    )
+}
+
+/// Uploads with a bar on the terminal.
+fn upload(api: &Client, name: &str, mime: &str, bytes: &[u8]) -> Result<String, String> {
+    eprintln!("uploading: {name} ({} bytes)", bytes.len());
+    let percent = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| api.upload(name, mime, bytes, &percent));
+        while io::stderr().is_terminal() && !job.is_finished() {
+            let done = percent.load(Ordering::Relaxed);
+            let shown = match done {
+                0 => "preparing…".into(),
+                100 => "DeepSeek is reading it…".into(),
+                _ => bar(done),
+            };
+            eprint!("\r\x1b[K{shown}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if io::stderr().is_terminal() {
+            eprint!("\r\x1b[K");
+        }
+        match job.join() {
+            Ok(sent) => sent.map_err(|e| e.to_string()),
+            Err(_) => Err("the upload was lost".into()),
+        }
+    })
+}
+
 /// `ds stop|continue|pin|delete|rename :CODE`
 fn manage(
     debug: bool,
@@ -448,6 +656,11 @@ fn manage(
             if !confirm(&format!("Delete \"{name}\" from DeepSeek for good?")) {
                 return Err("Nothing was deleted.".into());
             }
+            for left in (1..=5).rev() {
+                eprint!("\r\x1b[KDeleting in {left}… Ctrl+C keeps it");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            eprintln!("\r\x1b[K");
             daemon::Request::Delete {
                 chat: chat.clone(),
                 browser,
@@ -633,16 +846,9 @@ fn follow(id: String) -> Result<(), String> {
     }
 }
 
-/// `[y/N]`, asked on the terminal itself since stdin may be a pipe. No terminal means no.
+/// `[y/N]`. No terminal means no.
 fn confirm(question: &str) -> bool {
-    let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
-    let Ok(tty) = std::fs::File::open(tty) else {
-        return false;
-    };
-    eprint!("{question} [y/N] ");
-    let mut answer = String::new();
-    io::BufReader::new(tty).read_line(&mut answer).is_ok()
-        && answer.trim().eq_ignore_ascii_case("y")
+    line(&format!("{question} [y/N] ")).is_some_and(|a| a.eq_ignore_ascii_case("y"))
 }
 
 /// Reads a line without showing it.
@@ -807,6 +1013,14 @@ mod tests {
             Ok((None, "-- --browser".into()))
         );
         assert!(take(&["--browser=lynx"]).is_err());
+    }
+
+    #[test]
+    fn bars_and_ends_fit() {
+        assert_eq!(bar(0), format!("{}   0%", "░".repeat(20)));
+        assert_eq!(bar(100), format!("{} 100%", "█".repeat(20)));
+        assert_eq!(end_of("hello", 3), "llo");
+        assert_eq!(end_of("日本語", 5), "本語");
     }
 
     #[test]

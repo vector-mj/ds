@@ -160,6 +160,10 @@ pub enum Request {
     ResendSystem {
         chat: String,
     },
+    /// Looks through the messages that are kept here.
+    Find {
+        text: String,
+    },
     Quit,
 }
 
@@ -168,6 +172,9 @@ pub struct Reply {
     pub rows: Vec<Row>,
     pub open: Option<Chat>,
     pub error: Option<String>,
+    /// Chats a `Find` matched, by id, each with a line that holds the text.
+    #[serde(default)]
+    pub found: Vec<(String, String)>,
     /// The chat a `Send` went to.
     pub sent: Option<String>,
     /// Which build of ds answered.
@@ -508,6 +515,28 @@ impl State {
         }
     }
 
+    fn find(&self, text: &str) -> Vec<(String, String)> {
+        let wanted = text.to_lowercase();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let line = |chat: &Chat| {
+            let lines = chat.messages.iter().rev().flat_map(|m| m.text.lines());
+            lines.map(clean).find_map(|line| {
+                let low = line.to_lowercase();
+                let before = low[..low.find(&wanted)?].chars().count();
+                let start = before.saturating_sub(30);
+                let mut out = String::from(if start > 0 { "…" } else { "" });
+                out.extend(line.chars().skip(start).take(160));
+                Some(out)
+            })
+        };
+        let found = self.chats.iter();
+        found
+            .filter_map(|c| Some((c.id.clone(), line(c)?)))
+            .collect()
+    }
+
     fn rows(&self) -> Vec<Row> {
         let mut rows: Vec<Row> = self
             .chats
@@ -710,6 +739,10 @@ impl Server {
                 .unwrap()
                 .chat(&chat)
                 .map(|c| c.prompted = false),
+            Request::Find { text } => {
+                reply.found = self.state.lock().unwrap().find(&text);
+                Ok(())
+            }
             Request::Quit => Ok(()),
         };
         reply.error = result.err();
@@ -1188,6 +1221,25 @@ mod tests {
         assert!(!take(&mut chat, &mut next, block()));
         assert!(take(&mut chat, &mut next, block()));
         assert_eq!((chat.actions.len(), chat.got), (1, 1));
+    }
+
+    #[test]
+    fn finds_text_inside_chats() {
+        let mut s = state();
+        s.begin(
+            "a",
+            "q",
+            "Why does the Borrow checker complain?",
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let found = s.find("borrow CHECKER");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "a");
+        assert!(found[0].1.contains("Borrow checker"));
+        assert!(s.find("").is_empty() && s.find("nowhere").is_empty());
     }
 
     #[test]
